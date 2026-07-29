@@ -1,0 +1,16 @@
+# FST AI测试工作流 — 忽略运行时状态和报告
+.workflow/state/
+.workflow/reports/*.html
+.workflow/reports/*.md
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# Claude Code user config
+.claude/settings.local.json
