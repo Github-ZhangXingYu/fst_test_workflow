@@ -1,9 +1,8 @@
-# FST AI测试工作流 — 忽略运行时状态和报告
+# FST 模块业务测试工作流运行产物
 .workflow/state/
-.workflow/reports/*.html
-.workflow/reports/*.md
+.workflow/reports/
 
-# Python
+# Python（模块可选辅助脚本）
 __pycache__/
 *.pyc
 *.pyo
@@ -12,5 +11,9 @@ __pycache__/
 .vscode/
 .idea/
 
-# Claude Code user config
+# Claude Code 用户本地配置
 .claude/settings.local.json
+
+# 模块/机器本地覆盖配置与敏感数据
+.workflow/modules/**/local.*
+.workflow/modules/**/secrets.*
