@@ -18,6 +18,8 @@ argument: 模块名必填；后面可追加给 Claude 的特殊测试备注
 - `.workflow/modules/_template/module.json`
 - `.workflow/modules/_template/TESTING.md`
 
+如果 `.workflow/modules/<module>/` 已存在，还要完整读取其中的 `module.json` 和 `TESTING.md`，以增量更新方式保留模块负责人已确认的事实与备注。
+
 然后调用 `test-workflow-onboarder`。向它完整传递模块名和备注，要求它：
 
 1. 搜索 FST、ant、protocol 等同级仓库的真实源码、CMake、配置和已有测试；

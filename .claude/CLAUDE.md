@@ -49,10 +49,23 @@ signals_20260717_124300_01  # 同秒冲突
 其中包括 `state.json`、`events.jsonl`、FIFO、控制台补充输出及进程信息。最终报告为：
 
 ```text
-.workflow/feedback/<TEST_WORKFLOW_ID>.md
+.workflow/state/<TEST_WORKFLOW_ID>/report.md
 ```
 
 状态、事件、Agent任务、脚本参数和报告必须使用同一个完整 ID。
+
+## 强制生命周期
+
+每次运行必须完整读取并遵守 `.workflow/config/lifecycle.md`。业务步骤可以由 Claude 根据现场动态判断，但以下基础协议不能省略：
+
+```text
+new → DISCOVERING → PLANNING → STARTING
+→ 业务观察/交互/验证 → set-result
+→ CLEANING_UP → complete-cleanup
+→ REPORTING → validate-report → finish
+```
+
+每次阶段变化都调用 `state.py transition`；每个程序、Agent和临时资源都要登记。`finish` 只能在清理完成、报告与state一致且报告校验通过后执行。
 
 ## 主控与程序子 Agent
 
@@ -62,10 +75,13 @@ signals_20260717_124300_01  # 同秒冲突
 - 子 Agent理解本程序代码、控制输入、增量读取日志并判断局部状态；
 - 子 Agent之间不通信，只向主控报告；
 - 主控使用工具返回的 `agent_id` 恢复和通信，不依赖显示名称；
+- 一个Agent管理多个简单程序时，序号和日志游标按 `(agent_id, program_id)` 分别保存；
 - 主控是 `state.json` 和 `events.jsonl` 的唯一写入者；
 - 子 Agent只返回摘要、日志路径、偏移和关键证据，不回传大段日志。
 
 事件到达顺序不等于发生顺序。主控必须结合场景步骤、动作 ID、`observed_at`、`source_seq`、程序标识和日志偏移还原时序。
+
+所有通过 `process_io.py send` 发送的FIFO输入都要先登记 `pending_action`，确认日志结果后再标记完成。PTY/tmux等其他输入至少对不可安全重复的动作采用同一规则。恢复时如果动作仍为pending，必须先根据日志判断是否已执行，禁止直接重发。
 
 ## 交互与日志
 
@@ -86,9 +102,10 @@ signals_20260717_124300_01  # 同秒冲突
 1. 每次正式运行都重新检查现场进程、二进制、配置和日志。
 2. 已有且可信的程序可标记为 `reused`；交互式程序只有仍存在可控制输入通道时才能复用，否则本次重新启动。需要停止或重启既有程序时先确认。
 3. 新启动程序标记为 `started_by_workflow`，记录 PID、命令和 Linux 启动标识。
-4. 清理前重新验证 PID 身份，只停止 `started_by_workflow`。
-5. 禁止按模糊进程名批量 `pkill` 或 `killall`，禁止停止 `reused` 程序。
-6. 正常、失败、超时和中断恢复路径都必须尽力清理并生成报告。
+4. 启动或复用后立即 `register-program`；创建子Agent后立即按程序 `register-agent`。
+5. 清理前重新验证 PID 身份，只停止 `started_by_workflow`，并逐项登记清理结果。
+6. 禁止按模糊进程名批量 `pkill` 或 `killall`，禁止停止 `reused` 程序。
+7. 正常、失败、超时和中断恢复路径都必须进入统一清理与报告协议。
 
 ## 重试边界
 
@@ -98,12 +115,13 @@ signals_20260717_124300_01  # 同秒冲突
 - 环境性失败自动重试 1 次；
 - 测试资产调整最多 2 轮，每轮都需要确认；
 - 业务失败不自动重跑；
-- 达到上限后停止循环、清理并报告现有证据。
+- 每次操作前用 `state.py increment` 计数；返回 `allowed:false` 后不得执行该操作；
+- 达到上限后设置现有结果，进入清理并报告证据。
 
 模块可以覆盖时间限制，但不能取消全局硬超时和进程安全规则。
 
 ## 报告
 
-Claude 负责撰写报告，测试程序只需提供自身日志、输出和业务结果。报告头遵守 `.workflow/config/report-template.md`，最终使用 `.workflow/scripts/validate_report.py` 校验。
+Claude 负责撰写报告，测试程序只需提供自身日志、输出和业务结果。报告头遵守 `.workflow/config/report-template.md`，最终使用 `state.py validate-report` 同时校验报告语义和state一致性。
 
-状态统一为 `PASS / FAIL / BLOCKED / ERROR / TIMEOUT`。报告正文记录业务场景、程序时序、交互摘要、Agent ID、原始日志路径、关键证据和清理结果，不复制无关长日志或敏感输入。
+总体状态为 `PASS / FAIL / BLOCKED / ERROR / TIMEOUT`，业务状态独立为 `PASS / FAIL / NOT_RUN / UNKNOWN`。清理失败时总体状态必须是 `ERROR`，但保留实际业务状态。报告正文记录业务场景、程序时序、交互摘要、Agent ID、原始日志路径、关键证据和清理结果，不复制无关长日志或敏感输入。

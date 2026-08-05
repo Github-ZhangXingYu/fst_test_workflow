@@ -1,13 +1,14 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "workflow_name": "test-workflow",
+  "lifecycle_protocol": ".workflow/config/lifecycle.md",
+  "state_schema_version": 2,
   "id": {
     "format": "<module>_YYYYMMDD_HHMMSS",
     "collision_suffix": "_NN"
   },
   "paths": {
     "state_root": ".workflow/state",
-    "feedback_root": ".workflow/feedback",
     "module_root": ".workflow/modules"
   },
   "path_hints": {
@@ -45,6 +46,18 @@
     "BLOCKED",
     "ERROR",
     "TIMEOUT"
+  ],
+  "business_statuses": [
+    "PASS",
+    "FAIL",
+    "NOT_RUN",
+    "UNKNOWN"
+  ],
+  "scope_formats": [
+    "default",
+    "acceptance",
+    "scenario:<id>",
+    "custom:<name>"
   ],
   "event_types": [
     "READY",

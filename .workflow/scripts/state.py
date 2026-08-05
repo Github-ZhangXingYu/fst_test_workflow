@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Deterministic state/event helper for the Claude-driven test workflow."""
+"""Strict lifecycle/state helper for the Claude-driven test workflow."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -20,12 +21,32 @@ PHASES = {
     "VERIFYING",
     "ANALYZING",
     "WAITING_USER",
-    "REPORTING",
     "CLEANING_UP",
+    "REPORTING",
     "COMPLETED",
 }
+
+ALLOWED_TRANSITIONS = {
+    "CREATED": {"DISCOVERING", "CLEANING_UP"},
+    "DISCOVERING": {"PLANNING", "CLEANING_UP"},
+    "PLANNING": {"STARTING", "WAITING_USER", "CLEANING_UP"},
+    "STARTING": {"WAITING_READY", "INTERACTING", "WAITING_USER", "CLEANING_UP"},
+    "WAITING_READY": {"STARTING", "INTERACTING", "VERIFYING", "WAITING_USER", "CLEANING_UP"},
+    "INTERACTING": {"WAITING_READY", "VERIFYING", "WAITING_USER", "CLEANING_UP"},
+    "VERIFYING": {"INTERACTING", "ANALYZING", "WAITING_USER", "CLEANING_UP"},
+    "ANALYZING": {"STARTING", "INTERACTING", "VERIFYING", "WAITING_USER", "CLEANING_UP"},
+    "WAITING_USER": {"CLEANING_UP"},
+    "CLEANING_UP": {"REPORTING"},
+    "REPORTING": set(),
+    "COMPLETED": set(),
+}
+
 STATUSES = {"PASS", "FAIL", "BLOCKED", "ERROR", "TIMEOUT"}
+BUSINESS_STATUSES = {"PASS", "FAIL", "NOT_RUN", "UNKNOWN"}
 OWNERSHIP = {"reused", "started_by_workflow"}
+PROGRAM_CLEANUP_TERMINAL = {"STOPPED", "ALREADY_EXITED", "PRESERVED", "FAILED"}
+RESOURCE_CLEANUP_TERMINAL = {"REMOVED", "RETAINED", "FAILED"}
+SCOPE_PATTERN = re.compile(r"^(default|acceptance|scenario:[A-Za-z0-9_.-]+|custom:[^\r\n]+)$")
 
 
 def now_iso():
@@ -36,6 +57,12 @@ def sanitize_module(value):
     value = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-.")
     if not value:
         raise ValueError("module cannot be empty after sanitizing")
+    return value
+
+
+def validate_scope(value):
+    if not value or not SCOPE_PATTERN.match(value):
+        raise ValueError("scope must be default, acceptance, scenario:<id>, or custom:<name>")
     return value
 
 
@@ -62,7 +89,12 @@ def load_state(state_root, workflow_id):
     if not state_path.is_file():
         raise FileNotFoundError("state not found: {}".format(state_path))
     with state_path.open("r", encoding="utf-8") as handle:
-        return run_dir, json.load(handle)
+        state = json.load(handle)
+    if state.get("schema_version") != 2:
+        raise ValueError("unsupported state schema; expected version 2")
+    if state.get("test_workflow_id") != workflow_id:
+        raise ValueError("state TEST_WORKFLOW_ID mismatch")
+    return run_dir, state
 
 
 def save_state(run_dir, state):
@@ -72,7 +104,7 @@ def save_state(run_dir, state):
 
 def append_event(run_dir, state, event):
     event.setdefault("test_workflow_id", state["test_workflow_id"])
-    event["record_seq"] = state.get("next_record_seq", state.get("next_event_seq", 1))
+    event["record_seq"] = state.get("next_record_seq", 1)
     event.setdefault("recorded_at", now_iso())
     with (run_dir / "events.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -83,30 +115,80 @@ def append_event(run_dir, state, event):
     return event
 
 
+def set_cleanup_failure_result(state):
+    if state.get("result_candidate") != "ERROR":
+        state["pre_cleanup_status"] = state.get("result_candidate")
+    state["result_candidate"] = "ERROR"
+
+
+def require_not_halted(state, operation):
+    control = state.get("control", {})
+    if control.get("halt_required"):
+        raise ValueError("{} is blocked: {}; set result and enter CLEANING_UP".format(
+            operation, control.get("reason")))
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def command_new(args):
     module = sanitize_module(args.module)
+    scope = validate_scope(args.scope)
+    config_path = Path(args.config).resolve()
+    with config_path.open("r", encoding="utf-8") as handle:
+        config = json.load(handle)
+    limits = config.get("limits", {})
+    required_limits = (
+        "service_start_max_attempts",
+        "environment_retry_max",
+        "test_asset_adjustment_max_rounds",
+    )
+    for key in required_limits:
+        if not isinstance(limits.get(key), int) or limits[key] < 0:
+            raise ValueError("invalid workflow limit: {}".format(key))
+
     state_root = Path(args.state_root).resolve()
-    feedback_root = Path(args.feedback_root).resolve()
-    feedback_root.mkdir(parents=True, exist_ok=True)
     base_id = "{}_{}".format(module, datetime.now().strftime("%Y%m%d_%H%M%S"))
     workflow_id = base_id
     suffix = 1
-    while (state_root / workflow_id).exists() or (feedback_root / (workflow_id + ".md")).exists():
+    while (state_root / workflow_id).exists():
         workflow_id = "{}_{:02d}".format(base_id, suffix)
         suffix += 1
 
     run_dir = state_root / workflow_id
     run_dir.mkdir(parents=True, exist_ok=False)
+    created_at = now_iso()
     state = {
-        "schema_version": 1,
+        "schema_version": 2,
         "test_workflow_id": workflow_id,
         "module": module,
-        "scope": args.scope,
+        "scope": scope,
         "phase": "CREATED",
         "status": None,
-        "created_at": now_iso(),
-        "updated_at": now_iso(),
+        "business_status": "UNKNOWN",
+        "result_candidate": None,
+        "pre_cleanup_status": None,
+        "result_summary": None,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "completed_at": None,
         "next_record_seq": 1,
+        "current_context": {
+            "scenario": None,
+            "step": None,
+            "pending_action": None,
+            "last_completed_action": None,
+        },
+        "resume_context": {
+            "return_phase": None,
+            "reason": None,
+            "captured_at": None,
+        },
         "programs": {},
         "agents": {},
         "resources": [],
@@ -114,8 +196,28 @@ def command_new(args):
             "service_start": {},
             "environment_retry": 0,
             "test_asset_adjustment": 0,
+            "denied": [],
         },
-        "report_path": str(feedback_root / (workflow_id + ".md")),
+        "limits": {key: limits[key] for key in required_limits},
+        "cleanup": {
+            "status": "NOT_STARTED",
+            "started_at": None,
+            "completed_at": None,
+            "failures": [],
+        },
+        "control": {
+            "halt_required": False,
+            "reason": None,
+            "set_at": None,
+        },
+        "report_path": str(run_dir / "report.md"),
+        "report_validation": {
+            "status": "NOT_VALIDATED",
+            "report_path": None,
+            "sha256": None,
+            "validated_at": None,
+            "errors": [],
+        },
     }
     atomic_write_json(run_dir / "state.json", state)
     (run_dir / "events.jsonl").touch(exist_ok=False)
@@ -126,87 +228,262 @@ def command_transition(args):
     if args.phase not in PHASES:
         raise ValueError("unknown phase: {}".format(args.phase))
     run_dir, state = load_state(args.state_root, args.workflow_id)
-    previous = state.get("phase")
-    state["phase"] = args.phase
-    append_event(run_dir, state, {
+    previous = state["phase"]
+    target = args.phase
+    if (state.get("control", {}).get("halt_required") and
+            previous not in ("CLEANING_UP", "REPORTING") and target != "CLEANING_UP"):
+        raise ValueError("attempt limit reached; only CLEANING_UP transition is allowed")
+    if target == "COMPLETED":
+        raise ValueError("COMPLETED can only be entered through finish")
+    if target == previous:
+        raise ValueError("phase is already {}".format(target))
+
+    if previous == "WAITING_USER" and target != "CLEANING_UP":
+        expected = state["resume_context"].get("return_phase")
+        if target != expected:
+            raise ValueError("WAITING_USER can only return to {} or CLEANING_UP".format(expected))
+    elif target not in ALLOWED_TRANSITIONS.get(previous, set()):
+        raise ValueError("invalid phase transition: {} -> {}".format(previous, target))
+
+    if target == "WAITING_USER":
+        if not args.message:
+            raise ValueError("WAITING_USER requires a reason message")
+        state["resume_context"] = {
+            "return_phase": previous,
+            "reason": args.message,
+            "captured_at": now_iso(),
+        }
+    elif previous == "WAITING_USER":
+        state["resume_context"] = {"return_phase": None, "reason": None, "captured_at": None}
+
+    if target == "CLEANING_UP":
+        if state.get("result_candidate") is None:
+            raise ValueError("set-result is required before CLEANING_UP")
+        state["cleanup"]["status"] = "IN_PROGRESS"
+        state["cleanup"]["started_at"] = now_iso()
+    elif target == "REPORTING":
+        if state["cleanup"]["status"] not in ("COMPLETED", "PARTIAL"):
+            raise ValueError("cleanup must be completed before REPORTING")
+        if state["cleanup"]["status"] == "PARTIAL" and state.get("result_candidate") != "ERROR":
+            raise ValueError("partial cleanup requires overall ERROR result")
+        state["report_validation"] = {
+            "status": "NOT_VALIDATED",
+            "report_path": None,
+            "sha256": None,
+            "validated_at": None,
+            "errors": [],
+        }
+
+    state["phase"] = target
+    event = append_event(run_dir, state, {
         "type": "STATE_TRANSITION",
         "from": previous,
-        "to": args.phase,
+        "to": target,
         "summary": args.message or "",
         "observed_at": now_iso(),
     })
-    print(json.dumps({"phase": args.phase}, ensure_ascii=False))
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_set_context(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    require_not_halted(state, "set-context")
+    if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("cannot change scenario context in {}".format(state["phase"]))
+    context = state["current_context"]
+    context["scenario"] = args.scenario
+    context["step"] = args.step
+    if args.pending_action is not None:
+        if context.get("pending_action"):
+            raise ValueError("complete or reconcile the existing pending action first")
+        if not args.program:
+            raise ValueError("--program is required with --pending-action")
+        if args.program not in state["programs"]:
+            raise ValueError("pending action program must be registered first")
+        context["pending_action"] = {
+            "action_id": args.pending_action,
+            "program": args.program,
+            "set_at": now_iso(),
+        }
+    event = append_event(run_dir, state, {
+        "type": "CONTEXT_UPDATED",
+        "scenario": args.scenario,
+        "step": args.step,
+        "program": args.program,
+        "action_id": args.pending_action,
+        "observed_at": now_iso(),
+        "summary": args.message or "",
+    })
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_complete_action(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("cannot complete actions in {}".format(state["phase"]))
+    pending = state["current_context"].get("pending_action")
+    if not pending or pending.get("action_id") != args.action_id:
+        raise ValueError("action does not match current pending_action")
+    completed = {
+        "action_id": args.action_id,
+        "program": pending.get("program"),
+        "completed_at": now_iso(),
+        "summary": args.summary,
+    }
+    state["current_context"]["last_completed_action"] = completed
+    state["current_context"]["pending_action"] = None
+    event = append_event(run_dir, state, {
+        "type": "ACTION_COMPLETED",
+        "action_id": args.action_id,
+        "scenario": state["current_context"].get("scenario"),
+        "step": state["current_context"].get("step"),
+        "observed_at": completed["completed_at"],
+        "summary": args.summary,
+    })
+    print(json.dumps(event, ensure_ascii=False))
 
 
 def command_register_program(args):
-    if args.ownership not in OWNERSHIP:
-        raise ValueError("invalid ownership")
     run_dir, state = load_state(args.state_root, args.workflow_id)
-    state["programs"][args.program] = {
+    require_not_halted(state, "register-program")
+    if state["phase"] != "STARTING":
+        raise ValueError("programs must be registered in STARTING phase")
+    program = state["programs"].setdefault(args.program, {
+        "instances": [],
+        "current_instance_id": None,
+        "controller_agent_ids": [],
+        "last_event_type": None,
+        "last_event_at": None,
+    })
+    instance_id = args.instance_id or "{}#{}".format(args.program, len(program["instances"]) + 1)
+    if any(item["instance_id"] == instance_id for item in program["instances"]):
+        raise ValueError("duplicate program instance_id")
+    instance = {
+        "instance_id": instance_id,
         "pid": args.pid,
         "ownership": args.ownership,
         "command": args.command,
         "start_ticks": args.start_ticks,
         "registered_at": now_iso(),
         "log_paths": args.log_path or [],
-        "controller_agent_id": state["programs"].get(args.program, {}).get("controller_agent_id"),
+        "cleanup_status": "PRESERVED" if args.ownership == "reused" else "PENDING",
+        "cleanup_message": None,
     }
-    save_state(run_dir, state)
-    print(json.dumps(state["programs"][args.program], ensure_ascii=False))
+    program["instances"].append(instance)
+    program["current_instance_id"] = instance_id
+    event = append_event(run_dir, state, {
+        "type": "PROGRAM_REGISTERED",
+        "program": args.program,
+        "instance_id": instance_id,
+        "pid": args.pid,
+        "ownership": args.ownership,
+        "observed_at": now_iso(),
+        "summary": args.command,
+    })
+    print(json.dumps({"program": args.program, "instance": instance, "event": event}, ensure_ascii=False))
 
 
 def command_register_agent(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
-    state["agents"][args.agent_id] = {
-        "program": args.program,
+    require_not_halted(state, "register-agent")
+    if state["phase"] not in ("STARTING", "WAITING_READY", "INTERACTING", "VERIFYING", "ANALYZING"):
+        raise ValueError("agents can only be registered during active execution phases")
+    if args.program not in state["programs"]:
+        raise ValueError("register-program is required before register-agent")
+    agent = state["agents"].setdefault(args.agent_id, {
+        "registered_at": now_iso(),
+        "programs": {},
+    })
+    if args.program in agent["programs"]:
+        raise ValueError("agent is already registered for this program")
+    cursor = {
         "source_seq": args.source_seq,
         "last_log_path": args.log_path,
         "last_log_inode": args.log_inode,
         "last_log_offset": args.log_offset,
-        "registered_at": now_iso(),
+        "last_observed_at": None,
     }
-    program = state["programs"].setdefault(args.program, {})
-    program["controller_agent_id"] = args.agent_id
-    save_state(run_dir, state)
-    print(json.dumps(state["agents"][args.agent_id], ensure_ascii=False))
+    agent["programs"][args.program] = cursor
+    controllers = state["programs"][args.program]["controller_agent_ids"]
+    if args.agent_id not in controllers:
+        controllers.append(args.agent_id)
+    event = append_event(run_dir, state, {
+        "type": "AGENT_REGISTERED",
+        "agent_id": args.agent_id,
+        "program": args.program,
+        "observed_at": now_iso(),
+        "summary": "program controller registered",
+    })
+    print(json.dumps({"agent_id": args.agent_id, "program": args.program, "cursor": cursor, "event": event}, ensure_ascii=False))
 
 
 def command_resource(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
-    item = {"kind": args.kind, "path": args.path, "owner": args.owner, "created_at": now_iso()}
-    if not any(existing.get("kind") == args.kind and existing.get("path") == args.path
-               for existing in state["resources"]):
-        state["resources"].append(item)
-    save_state(run_dir, state)
+    require_not_halted(state, "resource registration")
+    if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("cannot register resources in {}".format(state["phase"]))
+    existing = next((item for item in state["resources"]
+                     if item.get("kind") == args.kind and item.get("path") == args.path), None)
+    if existing:
+        print(json.dumps(existing, ensure_ascii=False))
+        return
+    cleanup_required = args.cleanup_required == "true"
+    item = {
+        "kind": args.kind,
+        "path": args.path,
+        "owner": args.owner,
+        "created_at": now_iso(),
+        "cleanup_required": cleanup_required,
+        "cleanup_status": "PENDING" if cleanup_required else "RETAINED",
+        "cleanup_message": None,
+    }
+    state["resources"].append(item)
+    append_event(run_dir, state, {
+        "type": "RESOURCE_REGISTERED",
+        "kind": args.kind,
+        "path": args.path,
+        "observed_at": now_iso(),
+        "summary": args.owner or "",
+    })
     print(json.dumps(item, ensure_ascii=False))
 
 
 def command_event(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] == "COMPLETED":
+        raise ValueError("cannot append program events after completion")
     observed_at = args.observed_at or now_iso()
     source_order = "unknown"
     if args.agent_id:
-        agent = state["agents"].setdefault(args.agent_id, {"program": args.program})
-        agent["program"] = args.program or agent.get("program")
+        agent = state["agents"].get(args.agent_id)
+        if not agent or args.program not in agent.get("programs", {}):
+            raise ValueError("register-agent is required for this (agent_id, program) pair")
+        cursor = agent["programs"][args.program]
         if args.source_seq is not None:
-            previous_seq = agent.get("source_seq")
+            previous_seq = cursor.get("source_seq")
             source_order = "late" if previous_seq is not None and args.source_seq <= previous_seq else "in_order"
-            agent["source_seq"] = max(previous_seq or 0, args.source_seq)
-        if args.log_path is not None:
-            agent["last_log_path"] = args.log_path
-        previous_inode = agent.get("last_log_inode")
-        if args.log_inode is not None:
-            agent["last_log_inode"] = args.log_inode
-        if args.log_offset_end is not None:
-            if args.log_inode is not None and previous_inode not in (None, args.log_inode):
-                agent["last_log_offset"] = args.log_offset_end
-            else:
-                agent["last_log_offset"] = max(agent.get("last_log_offset", 0), args.log_offset_end)
-        agent["last_observed_at"] = observed_at
+            cursor["source_seq"] = max(previous_seq or 0, args.source_seq)
+        if source_order != "late":
+            previous_path = cursor.get("last_log_path")
+            previous_inode = cursor.get("last_log_inode")
+            previous_offset = cursor.get("last_log_offset", 0)
+            log_changed = ((args.log_path is not None and previous_path not in (None, args.log_path)) or
+                           (args.log_inode is not None and previous_inode not in (None, args.log_inode)))
+            log_truncated = (args.log_offset_start is not None and
+                             args.log_offset_start < previous_offset)
+            if args.log_path is not None:
+                cursor["last_log_path"] = args.log_path
+            if args.log_inode is not None:
+                cursor["last_log_inode"] = args.log_inode
+            if args.log_offset_end is not None:
+                cursor["last_log_offset"] = args.log_offset_end if (log_changed or log_truncated) else max(
+                    previous_offset, args.log_offset_end)
+            cursor["last_observed_at"] = observed_at
     if args.program:
-        program = state["programs"].setdefault(args.program, {})
-        program["last_event_type"] = args.type
-        program["last_event_at"] = observed_at
+        if args.program not in state["programs"]:
+            raise ValueError("register-program is required before program events")
+        state["programs"][args.program]["last_event_type"] = args.type
+        state["programs"][args.program]["last_event_at"] = observed_at
     event = append_event(run_dir, state, {
         "type": args.type,
         "program": args.program,
@@ -228,39 +505,305 @@ def command_event(args):
 
 def command_increment(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
+    require_not_halted(state, "increment")
     if args.counter.startswith("service_start."):
+        if state["phase"] != "STARTING":
+            raise ValueError("service_start attempts can only increment in STARTING")
         program = args.counter.split(".", 1)[1]
-        current = state["attempts"]["service_start"].get(program, 0) + 1
-        state["attempts"]["service_start"][program] = current
-    elif args.counter in ("environment_retry", "test_asset_adjustment"):
-        current = state["attempts"].get(args.counter, 0) + 1
-        state["attempts"][args.counter] = current
+        current = state["attempts"]["service_start"].get(program, 0)
+        limit = state["limits"]["service_start_max_attempts"]
+        setter = lambda value: state["attempts"]["service_start"].__setitem__(program, value)
+    elif args.counter == "environment_retry":
+        if state["phase"] != "ANALYZING":
+            raise ValueError("environment_retry can only increment in ANALYZING")
+        current = state["attempts"]["environment_retry"]
+        limit = state["limits"]["environment_retry_max"]
+        setter = lambda value: state["attempts"].__setitem__("environment_retry", value)
+    elif args.counter == "test_asset_adjustment":
+        if state["phase"] != "ANALYZING":
+            raise ValueError("test_asset_adjustment can only increment in ANALYZING")
+        current = state["attempts"]["test_asset_adjustment"]
+        limit = state["limits"]["test_asset_adjustment_max_rounds"]
+        setter = lambda value: state["attempts"].__setitem__("test_asset_adjustment", value)
     else:
         raise ValueError("unsupported counter")
-    save_state(run_dir, state)
-    allowed = args.limit is None or current <= args.limit
-    print(json.dumps({"counter": args.counter, "value": current, "limit": args.limit, "allowed": allowed}))
-    if not allowed:
-        return 2
-    return 0
+
+    attempted_value = current + 1
+    allowed = attempted_value <= limit
+    if allowed:
+        setter(attempted_value)
+    else:
+        state["attempts"]["denied"].append({
+            "counter": args.counter,
+            "attempted_value": attempted_value,
+            "limit": limit,
+            "denied_at": now_iso(),
+        })
+        state["control"] = {
+            "halt_required": True,
+            "reason": "attempt limit exceeded: {} ({}/{})".format(args.counter, attempted_value, limit),
+            "set_at": now_iso(),
+        }
+    event = append_event(run_dir, state, {
+        "type": "ATTEMPT_ALLOWED" if allowed else "ATTEMPT_DENIED",
+        "counter": args.counter,
+        "value": attempted_value,
+        "limit": limit,
+        "allowed": allowed,
+        "observed_at": now_iso(),
+        "summary": args.counter,
+    })
+    print(json.dumps({"counter": args.counter, "value": attempted_value, "limit": limit,
+                      "allowed": allowed, "event_seq": event["record_seq"]}))
+    return 0 if allowed else 2
+
+
+def command_set_result(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("result must be set before CLEANING_UP")
+    if args.status == "PASS" and args.business_status != "PASS":
+        raise ValueError("overall PASS requires BUSINESS_STATUS PASS")
+    if args.status == "FAIL" and args.business_status != "FAIL":
+        raise ValueError("overall FAIL requires BUSINESS_STATUS FAIL")
+    if args.business_status == "PASS" and state["current_context"].get("pending_action"):
+        raise ValueError("BUSINESS_STATUS PASS requires the pending action to be reconciled")
+    state["result_candidate"] = args.status
+    state["business_status"] = args.business_status
+    state["result_summary"] = args.summary
+    event = append_event(run_dir, state, {
+        "type": "RESULT_CANDIDATE_SET",
+        "status": args.status,
+        "business_status": args.business_status,
+        "observed_at": now_iso(),
+        "summary": args.summary,
+    })
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def find_program_instance(state, program_id, instance_id):
+    program = state["programs"].get(program_id)
+    if not program:
+        raise ValueError("unknown program: {}".format(program_id))
+    target_id = instance_id or program.get("current_instance_id")
+    for instance in program["instances"]:
+        if instance["instance_id"] == target_id:
+            return instance
+    raise ValueError("unknown program instance: {}".format(target_id))
+
+
+def command_mark_cleanup(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] != "CLEANING_UP":
+        raise ValueError("cleanup items can only be marked in CLEANING_UP")
+    if bool(args.program) == bool(args.resource_path):
+        raise ValueError("provide exactly one of --program or --resource-path")
+    failure = False
+    if args.program:
+        instance = find_program_instance(state, args.program, args.instance_id)
+        if args.status not in PROGRAM_CLEANUP_TERMINAL:
+            raise ValueError("invalid program cleanup status")
+        if instance["ownership"] == "reused" and args.status != "PRESERVED":
+            raise ValueError("reused programs must be PRESERVED")
+        if instance["ownership"] == "started_by_workflow" and args.status == "PRESERVED":
+            raise ValueError("workflow-owned programs cannot be PRESERVED")
+        instance["cleanup_status"] = args.status
+        instance["cleanup_message"] = args.message
+        item = "{}:{}".format(args.program, instance["instance_id"])
+        failure = args.status == "FAILED"
+        kind = "program"
+    else:
+        resource = next((item for item in state["resources"] if item["path"] == args.resource_path), None)
+        if not resource:
+            raise ValueError("unknown resource path")
+        if args.status not in RESOURCE_CLEANUP_TERMINAL:
+            raise ValueError("invalid resource cleanup status")
+        if resource["cleanup_required"] and args.status == "RETAINED":
+            raise ValueError("required cleanup resource cannot be RETAINED")
+        resource["cleanup_status"] = args.status
+        resource["cleanup_message"] = args.message
+        item = args.resource_path
+        failure = args.status == "FAILED"
+        kind = "resource"
+    if failure:
+        state["cleanup"]["status"] = "PARTIAL"
+        state["cleanup"]["failures"].append({"kind": kind, "item": item, "message": args.message})
+        set_cleanup_failure_result(state)
+    event = append_event(run_dir, state, {
+        "type": "CLEANUP_ITEM_MARKED",
+        "kind": kind,
+        "item": item,
+        "status": args.status,
+        "observed_at": now_iso(),
+        "summary": args.message or "",
+    })
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_complete_cleanup(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] != "CLEANING_UP":
+        raise ValueError("cleanup can only complete in CLEANING_UP")
+    pending = []
+    failures = list(state["cleanup"].get("failures", []))
+    for program_id, program in state["programs"].items():
+        for instance in program["instances"]:
+            status = instance["cleanup_status"]
+            expected = {"PRESERVED"} if instance["ownership"] == "reused" else {"STOPPED", "ALREADY_EXITED"}
+            if status == "FAILED":
+                marker = {"kind": "program", "item": "{}:{}".format(program_id, instance["instance_id"]),
+                          "message": instance.get("cleanup_message")}
+                if marker not in failures:
+                    failures.append(marker)
+            elif status not in expected:
+                pending.append("program:{}:{}".format(program_id, instance["instance_id"]))
+    for resource in state["resources"]:
+        status = resource["cleanup_status"]
+        expected = {"REMOVED"} if resource["cleanup_required"] else {"REMOVED", "RETAINED"}
+        if status == "FAILED":
+            marker = {"kind": "resource", "item": resource["path"], "message": resource.get("cleanup_message")}
+            if marker not in failures:
+                failures.append(marker)
+        elif status not in expected:
+            pending.append("resource:{}".format(resource["path"]))
+    if pending:
+        raise ValueError("cleanup still has pending items: {}".format(", ".join(pending)))
+    state["cleanup"]["failures"] = failures
+    state["cleanup"]["status"] = "PARTIAL" if failures else "COMPLETED"
+    state["cleanup"]["completed_at"] = now_iso()
+    if failures:
+        set_cleanup_failure_result(state)
+    event = append_event(run_dir, state, {
+        "type": "CLEANUP_COMPLETED",
+        "status": state["cleanup"]["status"],
+        "observed_at": state["cleanup"]["completed_at"],
+        "summary": args.summary or "",
+    })
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_validate_report(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] != "REPORTING":
+        raise ValueError("report can only be finalized in REPORTING")
+    report_path = Path(args.report or state["report_path"]).resolve()
+    if report_path != Path(state["report_path"]).resolve():
+        raise ValueError("report path must match state.report_path")
+    try:
+        from validate_report import parse_header, validate
+        values = parse_header(report_path)
+        errors = validate(report_path, values, state)
+    except Exception as error:
+        errors = [str(error)]
+    validation = {
+        "status": "VALID" if not errors else "INVALID",
+        "report_path": str(report_path),
+        "sha256": file_sha256(report_path) if report_path.is_file() else None,
+        "validated_at": now_iso(),
+        "errors": errors,
+    }
+    state["report_validation"] = validation
+    event = append_event(run_dir, state, {
+        "type": "REPORT_VALIDATED" if not errors else "REPORT_INVALID",
+        "report_path": str(report_path),
+        "observed_at": validation["validated_at"],
+        "summary": "valid" if not errors else "; ".join(errors),
+    })
+    print(json.dumps({"validation": validation, "event": event}, ensure_ascii=False, indent=2))
+    return 0 if not errors else 1
 
 
 def command_finish(args):
-    if args.status not in STATUSES:
-        raise ValueError("invalid status")
     run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] != "REPORTING":
+        raise ValueError("finish requires REPORTING phase")
+    if state["cleanup"]["status"] not in ("COMPLETED", "PARTIAL"):
+        raise ValueError("finish requires completed cleanup protocol")
+    if state["cleanup"]["status"] == "PARTIAL" and state.get("result_candidate") != "ERROR":
+        raise ValueError("partial cleanup requires overall ERROR")
+    validation = state["report_validation"]
+    if validation.get("status") != "VALID":
+        raise ValueError("finish requires a valid report")
+    report_path = Path(state["report_path"]).resolve()
+    if not report_path.is_file() or file_sha256(report_path) != validation.get("sha256"):
+        raise ValueError("report changed after validation")
+    from validate_report import parse_header, validate
+    errors = validate(report_path, parse_header(report_path), state)
+    if errors:
+        raise ValueError("report is no longer valid: {}".format("; ".join(errors)))
+    if state.get("result_candidate") not in STATUSES:
+        raise ValueError("missing result_candidate")
     state["phase"] = "COMPLETED"
-    state["status"] = args.status
-    if args.report:
-        state["report_path"] = args.report
+    state["status"] = state["result_candidate"]
     state["completed_at"] = now_iso()
-    append_event(run_dir, state, {
+    event = append_event(run_dir, state, {
         "type": "WORKFLOW_COMPLETED",
-        "status": args.status,
-        "observed_at": now_iso(),
-        "summary": args.summary or "",
+        "status": state["status"],
+        "business_status": state["business_status"],
+        "observed_at": state["completed_at"],
+        "summary": state.get("result_summary") or "",
     })
-    print(json.dumps({"test_workflow_id": args.workflow_id, "status": args.status}, ensure_ascii=False))
+    print(json.dumps({"test_workflow_id": args.workflow_id, "status": state["status"],
+                      "business_status": state["business_status"], "event": event}, ensure_ascii=False))
+
+
+def command_resume_plan(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    phase = state["phase"]
+    pending_action = state["current_context"].get("pending_action")
+    if phase == "COMPLETED":
+        next_action = "none_completed"
+    elif phase == "CLEANING_UP":
+        next_action = "continue_cleanup"
+    elif phase == "REPORTING":
+        next_action = "validate_report_or_finish"
+    elif state.get("control", {}).get("halt_required"):
+        next_action = ("reconcile_pending_action_then_set_result_and_cleanup" if pending_action
+                       else "set_result_then_enter_cleanup")
+    elif phase == "WAITING_USER":
+        next_action = "await_user_or_enter_cleanup"
+    elif pending_action:
+        next_action = "reconcile_pending_action_from_logs_before_resend"
+    else:
+        next_action = "verify_processes_then_resume_agents"
+    processes = []
+    for program_id, program in state["programs"].items():
+        for instance in program["instances"]:
+            processes.append({"program": program_id, **instance})
+    agents = []
+    for agent_id, agent in state["agents"].items():
+        for program_id, cursor in agent["programs"].items():
+            agents.append({"agent_id": agent_id, "program": program_id, "cursor": cursor})
+    registered_launches = {
+        (program_id, instance["pid"], instance.get("start_ticks"))
+        for program_id, program in state["programs"].items()
+        for instance in program["instances"]
+    }
+    unregistered_launches = []
+    for receipt_path in run_dir.glob("launch.*.json"):
+        try:
+            with receipt_path.open("r", encoding="utf-8") as handle:
+                receipt = json.load(handle)
+            receipt_identity = (receipt.get("program"), receipt.get("pid"), receipt.get("start_ticks"))
+            if receipt_identity not in registered_launches:
+                receipt["receipt_path"] = str(receipt_path)
+                unregistered_launches.append(receipt)
+        except (OSError, ValueError, TypeError):
+            unregistered_launches.append({"receipt_path": str(receipt_path), "invalid": True})
+    result = {
+        "test_workflow_id": args.workflow_id,
+        "phase": phase,
+        "current_context": state["current_context"],
+        "resume_context": state["resume_context"],
+        "processes_to_verify": processes,
+        "agents_to_resume": agents,
+        "unregistered_launch_receipts": unregistered_launches,
+        "cleanup": state["cleanup"],
+        "control": state["control"],
+        "report_validation": state["report_validation"],
+        "next_action": next_action,
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 def command_show(args):
@@ -276,7 +819,7 @@ def build_parser():
     new = sub.add_parser("new")
     new.add_argument("--module", required=True)
     new.add_argument("--scope", default="default")
-    new.add_argument("--feedback-root", default=".workflow/feedback")
+    new.add_argument("--config", default=".workflow/config/workflow.json")
     new.set_defaults(func=command_new)
 
     transition = sub.add_parser("transition")
@@ -285,13 +828,29 @@ def build_parser():
     transition.add_argument("--message")
     transition.set_defaults(func=command_transition)
 
+    context = sub.add_parser("set-context")
+    context.add_argument("--id", dest="workflow_id", required=True)
+    context.add_argument("--scenario", required=True)
+    context.add_argument("--step", required=True)
+    context.add_argument("--pending-action")
+    context.add_argument("--program")
+    context.add_argument("--message")
+    context.set_defaults(func=command_set_context)
+
+    complete_action = sub.add_parser("complete-action")
+    complete_action.add_argument("--id", dest="workflow_id", required=True)
+    complete_action.add_argument("--action-id", required=True)
+    complete_action.add_argument("--summary", required=True)
+    complete_action.set_defaults(func=command_complete_action)
+
     program = sub.add_parser("register-program")
     program.add_argument("--id", dest="workflow_id", required=True)
     program.add_argument("--program", required=True)
+    program.add_argument("--instance-id")
     program.add_argument("--pid", type=int, required=True)
     program.add_argument("--ownership", required=True, choices=sorted(OWNERSHIP))
     program.add_argument("--command", required=True)
-    program.add_argument("--start-ticks", type=int)
+    program.add_argument("--start-ticks", type=int, required=True)
     program.add_argument("--log-path", action="append")
     program.set_defaults(func=command_register_program)
 
@@ -310,6 +869,7 @@ def build_parser():
     resource.add_argument("--kind", required=True)
     resource.add_argument("--path", required=True)
     resource.add_argument("--owner")
+    resource.add_argument("--cleanup-required", choices=["true", "false"], default="true")
     resource.set_defaults(func=command_resource)
 
     event = sub.add_parser("event")
@@ -332,15 +892,42 @@ def build_parser():
     increment = sub.add_parser("increment")
     increment.add_argument("--id", dest="workflow_id", required=True)
     increment.add_argument("--counter", required=True)
-    increment.add_argument("--limit", type=int)
     increment.set_defaults(func=command_increment)
+
+    result = sub.add_parser("set-result")
+    result.add_argument("--id", dest="workflow_id", required=True)
+    result.add_argument("--status", required=True, choices=sorted(STATUSES))
+    result.add_argument("--business-status", required=True, choices=sorted(BUSINESS_STATUSES))
+    result.add_argument("--summary", required=True)
+    result.set_defaults(func=command_set_result)
+
+    mark_cleanup = sub.add_parser("mark-cleanup")
+    mark_cleanup.add_argument("--id", dest="workflow_id", required=True)
+    mark_cleanup.add_argument("--program")
+    mark_cleanup.add_argument("--instance-id")
+    mark_cleanup.add_argument("--resource-path")
+    mark_cleanup.add_argument("--status", required=True,
+                              choices=sorted(PROGRAM_CLEANUP_TERMINAL | RESOURCE_CLEANUP_TERMINAL))
+    mark_cleanup.add_argument("--message")
+    mark_cleanup.set_defaults(func=command_mark_cleanup)
+
+    complete_cleanup = sub.add_parser("complete-cleanup")
+    complete_cleanup.add_argument("--id", dest="workflow_id", required=True)
+    complete_cleanup.add_argument("--summary")
+    complete_cleanup.set_defaults(func=command_complete_cleanup)
+
+    validate_report = sub.add_parser("validate-report")
+    validate_report.add_argument("--id", dest="workflow_id", required=True)
+    validate_report.add_argument("--report")
+    validate_report.set_defaults(func=command_validate_report)
 
     finish = sub.add_parser("finish")
     finish.add_argument("--id", dest="workflow_id", required=True)
-    finish.add_argument("--status", required=True, choices=sorted(STATUSES))
-    finish.add_argument("--report")
-    finish.add_argument("--summary")
     finish.set_defaults(func=command_finish)
+
+    resume = sub.add_parser("resume-plan")
+    resume.add_argument("--id", dest="workflow_id", required=True)
+    resume.set_defaults(func=command_resume_plan)
 
     show = sub.add_parser("show")
     show.add_argument("--id", dest="workflow_id", required=True)

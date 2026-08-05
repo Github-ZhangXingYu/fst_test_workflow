@@ -15,7 +15,7 @@
 
 ### 特殊测试备注
 
-- `无 / /test-workflow-init 传入的可选备注`
+- `无 / test-workflow-init 传入的可选备注`
 
 备注用于提醒 Claude，不自动视为已确认配置或业务事实。
 
@@ -84,11 +84,14 @@
 
 ## 6. 结果解释
 
-- `PASS` 的业务证据：
-- `FAIL` 的业务证据：
+- `BUSINESS_STATUS: PASS` 的业务证据：
+- `BUSINESS_STATUS: FAIL` 的业务证据：
+- 业务未执行或证据不足时使用 `NOT_RUN / UNKNOWN` 的条件：
 - `BLOCKED` 的环境证据：
 - `ERROR` 的测试资产/工作流证据：
 - `TIMEOUT` 后需要保留的证据：
+
+总体 `STATUS` 表示工作流是否完整成功；业务结论独立记录。业务已通过或失败但清理失败时，总体为 `ERROR`，业务状态仍保留原结论。
 
 ## 7. 测试资产评估
 

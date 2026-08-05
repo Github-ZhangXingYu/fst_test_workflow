@@ -6,76 +6,79 @@ argument: 模块名与可选测试需求；也支持 --resume 或 --cleanup TEST
 
 # /test-workflow
 
-使用方式：
-
 ```text
 /test-workflow <module> [测试范围或业务需求]
 /test-workflow --resume <TEST_WORKFLOW_ID>
 /test-workflow --cleanup <TEST_WORKFLOW_ID>
 ```
 
-执行本命令的主 Claude Code 会话就是测试工作流主控（orchestrator）。不要再启动一个编排器子 Agent，因为程序控制子 Agent 必须由主会话直接创建、记录和恢复。
+执行本命令的主 Claude Code 会话就是 orchestrator。不要再创建编排器子 Agent；程序控制子 Agent必须由主会话直接创建、登记和恢复。
 
-开始前完整读取：
+开始前完整读取并遵守：
 
 - `.workflow/config/workflow.json`
+- `.workflow/config/lifecycle.md`
+- `.workflow/config/report-template.md`
 - `.workflow/modules/<module>/module.json`
 - `.workflow/modules/<module>/TESTING.md`
-- `.workflow/config/report-template.md`
 
-## 新建运行
+`lifecycle.md` 是强制协议，不是参考建议。业务场景可以动态判断，但不得跳过其中任何登记、transition、计数、清理、校验和finish条件。
 
-1. 使用 `.workflow/scripts/state.py new` 创建全局唯一的 `TEST_WORKFLOW_ID`。ID 已包含模块前缀，例如 `signals_20260717_124300`。
-2. 所有本次状态、事件、FIFO、控制台补充输出和 PID 信息都放在 `.workflow/state/<TEST_WORKFLOW_ID>/`。
-3. 分析用户需求、当前代码改动、相关 RPC/协议及已有测试，确定受影响的业务场景。
-4. 现场重新检查二进制、配置、进程和日志；不得依赖 init 时观察到的运行状态。
-5. 形成简短计划并直接执行。只有停止或重启既有进程、产生未授权外部副作用、调整测试资产等操作才需要用户确认。
+## 新运行
+
+1. 把用户范围归一化为 `default`、`acceptance`、`scenario:<id>` 或 `custom:<name>`。
+2. 使用 `state.py new` 创建包含模块前缀的 `TEST_WORKFLOW_ID`。
+3. transition到 `DISCOVERING`，分析用户需求、当前代码改动、RPC/协议和已有测试。
+4. transition到 `PLANNING`，现场核对二进制、配置、进程、日志及风险，形成简短计划。
+5. transition到 `STARTING`，按生命周期协议启动/复用并登记每个程序、Agent和临时资源。
+6. 在 `WAITING_READY / INTERACTING / VERIFYING / ANALYZING` 中执行“观察—判断—操作”，每次phase变化都调用transition。
+7. 得出结果后调用 `set-result`，无论PASS、业务失败、阻塞、错误或超时，都进入统一清理、报告和finish路径。
+
+正常无副作用计划直接执行。只有停止/重启既有进程、未授权外部副作用和调整测试资产时才询问用户。
 
 ## 程序控制子 Agent
 
-主控根据场景启动 `test-workflow-program-controller`：
+使用 `test-workflow-program-controller`：
 
-- 每个需要持续理解、交互和判断的程序使用一个子 Agent；
-- 简单基础服务允许由一个环境类子 Agent 合并负责；
-- 记录工具实际返回的 `agent_id`，后续通信和恢复使用 ID，不依赖显示名称；
+- 复杂交互程序通常一程序一Agent；简单基础服务允许共享一个Agent；
+- 使用工具返回的真实 `agent_id`，不依赖显示名称；
+- 共享Agent时必须为每个程序分别 `register-agent`，序号和日志游标按 `(agent_id, program_id)` 隔离；
 - 子 Agent之间不通信，只向主控返回结构化事件；
-- 子 Agent按阶段唤醒，从上次日志偏移继续检查，不要求持续占用上下文监听；
-- 如果内网版本不支持按 ID 恢复，重新创建子 Agent时必须传入原程序、日志偏移和最近状态，并在报告中记录兼容降级。
+- 子 Agent按阶段唤醒，从登记的inode/偏移继续读取，不持续占用上下文监听；
+- 长日志与代码分析留在子 Agent上下文中，主控只接收摘要和证据位置；
+- 内网版本无法按ID恢复时，创建新Agent并传入同一程序游标，在报告中记录兼容降级。
 
-子 Agent的长日志与代码分析留在其上下文中，主控只接收摘要和证据位置。主控是 `state.json` 与 `events.jsonl` 的唯一写入者。
+主控是 `state.json` 与 `events.jsonl` 的唯一写入者。
 
-事件不能按消息到达顺序解释。主控必须使用场景步骤、动作 ID、`observed_at`、`source_seq`、程序标识和日志偏移重建时序，并使用 `state.py event` 持久化。
+## 交互规则
 
-## 多程序交互循环
-
-按照 `TESTING.md` 的业务检查点执行“观察—判断—操作”：
-
-1. 启动或复用所需程序，记录 `started_by_workflow` 或 `reused`；既有交互式程序没有可控制输入通道时不得静默复用；
-2. 唤醒相应子 Agent读取程序日志，判断启动进度和就绪状态；
-3. 通过该程序在本次 state 目录中的 FIFO 输入交互命令；
-4. FIFO 不兼容时，使用模块确认过的 PTY/tmux 方案；
-5. 根据日志中的进度和语义检查点决定继续等待、执行下一动作或结束；
-6. 固定间隔只代表再次观察的频率，不能用固定 sleep 直接宣布业务完成；
-7. 每个阶段同时受模块超时、全局硬超时和次数限制约束。
+- 默认通过本次state目录的FIFO输入，FIFO不兼容时使用模块确认过的PTY/tmux；
+- 已有交互式程序没有可控制输入通道时不得静默复用；
+- 固定间隔只表示再次观察的频率，不能代替业务就绪判断；
+- 所有通过 `process_io.py send` 发送的FIFO输入都必须先登记绑定目标程序的 `pending_action`，日志确认完成后调用 `complete-action`；
+- 收到多个程序事件时按业务步骤、动作ID、时间、每程序序号和日志偏移重建时序，不按消息到达顺序判断。
 
 ## 结果与职责边界
 
-- `PASS`：已执行场景全部符合预期；
-- `FAIL`：系统和测试有效运行，但业务结果不符合预期；
-- `BLOCKED`：依赖、配置、数据、账号或环境不足，无法有效测试；
-- `ERROR`：测试资产、接入信息或工作流执行错误；
-- `TIMEOUT`：在限制内无法确认启动、交互或业务结果。
+总体 `STATUS`：`PASS / FAIL / BLOCKED / ERROR / TIMEOUT`。
 
-业务失败直接记录并体现在报告中。测试工作流不得修改 `service/` 等业务模块代码，也不得把修复业务缺陷作为测试流程的一部分。
+独立 `BUSINESS_STATUS`：`PASS / FAIL / NOT_RUN / UNKNOWN`。例如业务测试通过但清理失败时：
 
-测试程序或测试用例属于测试资产。确因接口变化、覆盖不足或错误判定需要调整时，由主控一次性说明原因、文件、范围和重测方式；用户确认后才能修改，且优先在 init/接入验收阶段解决。
+```text
+STATUS: ERROR
+BUSINESS_STATUS: PASS
+```
 
-## 恢复、清理和报告
+业务失败只记录并报告。工作流不得修改 `service/` 等业务模块代码，不在测试流程中修复业务缺陷。
 
-- `--resume`：读取指定 state，重新核对 PID 的命令行、启动标识和存活状态后继续；不能只信任旧 PID。
-- `--cleanup`：只停止 state 中标记为 `started_by_workflow` 且身份仍匹配的进程，清理本次 FIFO；绝不停止 `reused` 进程。
-- 正常结束和异常结束都要进入清理阶段，并尽力生成报告。
-- 报告写入 `.workflow/feedback/<TEST_WORKFLOW_ID>.md`，由 Claude 编写并用 `validate_report.py` 校验。
-- 接入验收完整通过时，将模块状态更新为 `READY`；`UNVERIFIED` 模块正式运行时只提示一次，不反复打断。
+测试程序或测试用例确需调整时，由主控一次性说明原因、文件、范围和重测方式；用户确认后才能修改，并在修改前执行测试资产调整计数。
 
-主控必须遵守 `.workflow/config/workflow.json` 中的重试上限。业务失败不得自动重跑；达到限制后停止循环、清理并报告现有证据。
+## 恢复与清理
+
+`--resume` 必须先调用 `state.py resume-plan`，逐一核对登记进程，按 `(agent_id, program_id)` 恢复Agent。如果存在未完成动作，先用日志确认其是否生效，禁止直接重发。
+
+`--cleanup` 必须处理state中所有程序实例和临时资源：只停止身份匹配的 `started_by_workflow`，保留 `reused`，逐项记录结果，然后完成报告。不得使用模糊 `pkill/killall`。
+
+达到任意次数限制且返回 `allowed:false` 时，禁止继续该操作，立即根据现有证据设置结果并进入清理。
+
+最终报告写入 `.workflow/state/<TEST_WORKFLOW_ID>/report.md`。必须先通过 `state.py validate-report`，清理完成且报告未被修改时，`state.py finish` 才会允许进入 `COMPLETED`。

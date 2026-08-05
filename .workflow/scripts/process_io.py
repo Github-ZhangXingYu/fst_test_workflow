@@ -62,9 +62,18 @@ def load_run_state(run_dir, workflow_id):
         raise FileNotFoundError("state not found: {}".format(state_path))
     with state_path.open("r", encoding="utf-8") as handle:
         state = json.load(handle)
+    if state.get("schema_version") != 2:
+        raise ValueError("unsupported state schema; expected version 2")
     if state.get("test_workflow_id") != workflow_id:
         raise ValueError("state TEST_WORKFLOW_ID mismatch")
     return run_dir, state
+
+
+def require_not_halted(state, operation):
+    control = state.get("control", {})
+    if control.get("halt_required"):
+        raise ValueError("{} is blocked: {}; set result and enter CLEANING_UP".format(
+            operation, control.get("reason")))
 
 
 def proc_info(pid):
@@ -94,8 +103,30 @@ def proc_info(pid):
 
 def command_launch(args):
     require_linux()
-    run_dir, _ = load_run_state(args.run_dir, args.workflow_id)
+    run_dir, state = load_run_state(args.run_dir, args.workflow_id)
+    require_not_halted(state, "program launch")
+    if state.get("phase") != "STARTING":
+        raise ValueError("program launch requires STARTING phase")
     program = safe_program(args.program)
+    registered_instances = [
+        instance for instance in state.get("programs", {}).get(program, {}).get("instances", [])
+        if instance.get("ownership") == "started_by_workflow"
+    ]
+    registered_identities = {(item.get("pid"), item.get("start_ticks")) for item in registered_instances}
+    unregistered_receipts = 0
+    for receipt_path in run_dir.glob("launch.{}.*.json".format(program)):
+        try:
+            with receipt_path.open("r", encoding="utf-8") as handle:
+                receipt = json.load(handle)
+            if (receipt.get("pid"), receipt.get("start_ticks")) not in registered_identities:
+                unregistered_receipts += 1
+        except (OSError, ValueError, TypeError):
+            # A corrupt durable receipt still represents a consumed launch attempt.
+            unregistered_receipts += 1
+    used_starts = len(registered_instances) + unregistered_receipts
+    allowed_starts = state.get("attempts", {}).get("service_start", {}).get(program, 0)
+    if allowed_starts <= used_starts:
+        raise ValueError("state.py increment service_start.{} is required before launch".format(program))
     fifo = ensure_inside(run_dir / (program + ".stdin.fifo"), run_dir)
     console = ensure_inside(args.console_log or run_dir / (program + ".console.log"), run_dir)
     command = list(args.command)
@@ -139,13 +170,62 @@ def command_launch(args):
         "launched_at": now_iso(),
         "command": command,
     })
+    receipt = run_dir / "launch.{}.{}.json".format(program, process.pid)
+    receipt_tmp = receipt.with_name(receipt.name + ".tmp")
+    try:
+        with receipt_tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(info, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(receipt_tmp), str(receipt))
+    except Exception:
+        # A process without a durable launch receipt cannot be recovered safely.
+        try:
+            process_group = os.getpgid(process.pid)
+            os.killpg(process_group, signal.SIGTERM)
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process_group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=2.0)
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            receipt_tmp.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            fifo.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    info["launch_receipt"] = str(receipt)
     print(json.dumps(info, ensure_ascii=False))
 
 
 def command_send(args):
     require_linux()
-    run_dir, _ = load_run_state(args.run_dir, args.workflow_id)
+    run_dir, state = load_run_state(args.run_dir, args.workflow_id)
+    require_not_halted(state, "program input")
+    if state.get("phase") not in ("STARTING", "WAITING_READY", "INTERACTING", "VERIFYING"):
+        raise ValueError("program input is not allowed in {}".format(state.get("phase")))
     fifo = ensure_inside(args.fifo, run_dir)
+    if args.program not in state.get("programs", {}):
+        raise ValueError("program must be registered before input")
+    pending = state.get("current_context", {}).get("pending_action")
+    if (not pending or pending.get("action_id") != args.action_id
+            or pending.get("program") != args.program):
+        raise ValueError("FIFO input requires a matching pending_action")
+    registered_fifo = any(
+        item.get("kind") == "fifo" and Path(item.get("path", "")).resolve() == fifo
+        for item in state.get("resources", [])
+    )
+    if not registered_fifo:
+        raise ValueError("FIFO must be registered as a workflow resource before input")
     if not fifo.exists() or not stat.S_ISFIFO(fifo.stat().st_mode):
         raise ValueError("FIFO does not exist: {}".format(fifo))
     payload = args.text.encode(args.encoding)
@@ -167,6 +247,8 @@ def command_send(args):
     print(json.dumps({
         "test_workflow_id": args.workflow_id,
         "fifo": str(fifo),
+        "program": args.program,
+        "action_id": args.action_id,
         "bytes_written": written,
         "sent_at": now_iso(),
     }))
@@ -183,13 +265,20 @@ def command_inspect(args):
 def command_stop(args):
     require_linux()
     _, state = load_run_state(args.run_dir, args.workflow_id)
+    if state.get("phase") not in ("STARTING", "ANALYZING", "CLEANING_UP"):
+        raise ValueError("program stop is not allowed in {}".format(state.get("phase")))
     program = state.get("programs", {}).get(args.program)
     if not program:
         raise ValueError("program is not registered in this workflow state")
-    if program.get("ownership") != "started_by_workflow":
+    instance_id = args.instance_id or program.get("current_instance_id")
+    instance = next((item for item in program.get("instances", [])
+                     if item.get("instance_id") == instance_id), None)
+    if not instance:
+        raise ValueError("program instance is not registered in this workflow state")
+    if instance.get("ownership") != "started_by_workflow":
         raise ValueError("refusing to stop a process not owned by this workflow")
-    pid = program.get("pid")
-    expected_start_ticks = program.get("start_ticks")
+    pid = instance.get("pid")
+    expected_start_ticks = instance.get("start_ticks")
     if not isinstance(pid, int) or expected_start_ticks is None:
         raise ValueError("registered PID identity is incomplete")
     info = proc_info(pid)
@@ -215,6 +304,7 @@ def command_stop(args):
     result.update({
         "test_workflow_id": args.workflow_id,
         "program": args.program,
+        "instance_id": instance_id,
         "signal": args.signal,
         "target_kind": target_kind,
         "requested_at": now_iso(),
@@ -226,7 +316,9 @@ def command_stop(args):
 
 def command_remove_fifo(args):
     require_linux()
-    run_dir, _ = load_run_state(args.run_dir, args.workflow_id)
+    run_dir, state = load_run_state(args.run_dir, args.workflow_id)
+    if state.get("phase") != "CLEANING_UP":
+        raise ValueError("FIFO removal requires CLEANING_UP phase")
     fifo = ensure_inside(args.fifo, run_dir)
     if not fifo.exists():
         print(json.dumps({
@@ -288,6 +380,8 @@ def build_parser():
     send.add_argument("--id", dest="workflow_id", required=True)
     send.add_argument("--run-dir", required=True)
     send.add_argument("--fifo", required=True)
+    send.add_argument("--program", required=True)
+    send.add_argument("--action-id", required=True)
     send.add_argument("--text", required=True)
     send.add_argument("--no-newline", action="store_true")
     send.add_argument("--encoding", default="utf-8")
@@ -303,6 +397,7 @@ def build_parser():
     stop.add_argument("--id", dest="workflow_id", required=True)
     stop.add_argument("--run-dir", required=True)
     stop.add_argument("--program", required=True)
+    stop.add_argument("--instance-id")
     stop.add_argument("--signal", choices=["INT", "TERM", "KILL"], default="TERM")
     stop.add_argument("--grace", type=float, default=5.0)
     stop.add_argument("--process-group", action="store_true")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the fixed header of a test-workflow Markdown report."""
+"""Validate a test-workflow report, optionally against its lifecycle state."""
 
 import argparse
 import json
@@ -9,11 +9,12 @@ from datetime import datetime
 from pathlib import Path
 
 
-START = "TEST_WORKFLOW_RESULT_V1"
+START = "TEST_WORKFLOW_RESULT_V2"
 END = "END_TEST_WORKFLOW_RESULT"
 FIELDS = [
     "TEST_WORKFLOW_ID",
     "STATUS",
+    "BUSINESS_STATUS",
     "MODULE",
     "SCOPE",
     "CODE_REVISION",
@@ -26,10 +27,12 @@ FIELDS = [
     "SUMMARY",
 ]
 STATUSES = {"PASS", "FAIL", "BLOCKED", "ERROR", "TIMEOUT"}
+BUSINESS_STATUSES = {"PASS", "FAIL", "NOT_RUN", "UNKNOWN"}
+SCOPE_PATTERN = re.compile(r"^(default|acceptance|scenario:[A-Za-z0-9_.-]+|custom:[^\r\n]+)$")
 
 
 def parse_header(path):
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
     if not lines or lines[0].strip() != START:
         raise ValueError("report must start with {}".format(START))
     values = {}
@@ -53,27 +56,49 @@ def parse_header(path):
     return values
 
 
-def validate(path, values):
+def parse_time(value, field, errors):
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            errors.append("{} must include a timezone".format(field))
+        return parsed
+    except ValueError:
+        errors.append("{} is not ISO-8601".format(field))
+        return None
+
+
+def validate(path, values, state=None):
+    path = Path(path).resolve()
     errors = []
     workflow_id = values["TEST_WORKFLOW_ID"]
     module = values["MODULE"]
+    status = values["STATUS"]
+    business_status = values["BUSINESS_STATUS"]
+
     if not re.match(r"^[A-Za-z0-9_.-]+_\d{8}_\d{6}(?:_\d{2})?$", workflow_id):
         errors.append("invalid TEST_WORKFLOW_ID format")
     if not workflow_id.startswith(module + "_"):
         errors.append("TEST_WORKFLOW_ID must start with MODULE prefix")
-    if path.stem != workflow_id:
-        errors.append("report filename must equal TEST_WORKFLOW_ID.md")
-    if values["STATUS"] not in STATUSES:
+    if path.name != "report.md" or path.parent.name != workflow_id:
+        errors.append("report path must be <TEST_WORKFLOW_ID>/report.md")
+    if status not in STATUSES:
         errors.append("invalid STATUS")
-    if not values["SCOPE"]:
-        errors.append("SCOPE is empty")
+    if business_status not in BUSINESS_STATUSES:
+        errors.append("invalid BUSINESS_STATUS")
+    if status == "PASS" and business_status != "PASS":
+        errors.append("overall PASS requires BUSINESS_STATUS PASS")
+    if status == "FAIL" and business_status != "FAIL":
+        errors.append("overall FAIL requires BUSINESS_STATUS FAIL")
+    if not SCOPE_PATTERN.match(values["SCOPE"]):
+        errors.append("invalid SCOPE")
     if not values["CODE_REVISION"]:
         errors.append("CODE_REVISION is empty")
-    for field in ("START_TIME", "END_TIME"):
-        try:
-            datetime.fromisoformat(values[field])
-        except ValueError:
-            errors.append("{} is not ISO-8601".format(field))
+
+    start_time = parse_time(values["START_TIME"], "START_TIME", errors)
+    end_time = parse_time(values["END_TIME"], "END_TIME", errors)
+    if start_time is not None and end_time is not None and end_time < start_time:
+        errors.append("END_TIME must not be earlier than START_TIME")
+
     counts = {}
     for field in ("TOTAL", "PASSED", "FAILED", "SKIPPED"):
         value = values[field]
@@ -82,26 +107,75 @@ def validate(path, values):
         elif value.isdigit():
             counts[field] = int(value)
         else:
+            counts[field] = "INVALID"
             errors.append("{} must be a non-negative integer or UNKNOWN".format(field))
-    if all(counts.get(field) is not None for field in counts):
+    known = [value is not None and value != "INVALID" for value in counts.values()]
+    unknown = [value is None for value in counts.values()]
+    if any(known) and any(unknown):
+        errors.append("result counts must be all numeric or all UNKNOWN")
+    if all(known):
         if counts["TOTAL"] != counts["PASSED"] + counts["FAILED"] + counts["SKIPPED"]:
             errors.append("TOTAL must equal PASSED + FAILED + SKIPPED")
+        if business_status == "PASS":
+            if counts["FAILED"] != 0:
+                errors.append("BUSINESS_STATUS PASS requires FAILED == 0")
+            if counts["TOTAL"] <= 0 or counts["PASSED"] <= 0:
+                errors.append("numeric BUSINESS_STATUS PASS requires at least one passed scenario")
+        if business_status == "FAIL" and counts["FAILED"] <= 0:
+            errors.append("numeric BUSINESS_STATUS FAIL requires FAILED > 0")
     if not values["SUMMARY"] or "\n" in values["SUMMARY"]:
         errors.append("SUMMARY must be one non-empty line")
+
+    if state is not None:
+        if state.get("schema_version") != 2:
+            errors.append("state schema must be version 2")
+        if state.get("test_workflow_id") != workflow_id:
+            errors.append("report TEST_WORKFLOW_ID does not match state")
+        if state.get("module") != module:
+            errors.append("report MODULE does not match state")
+        if state.get("scope") != values["SCOPE"]:
+            errors.append("report SCOPE does not match state")
+        expected_status = state.get("status") if state.get("phase") == "COMPLETED" else state.get("result_candidate")
+        if expected_status != status:
+            errors.append("report STATUS does not match state result")
+        if state.get("business_status") != business_status:
+            errors.append("report BUSINESS_STATUS does not match state")
+        if business_status == "PASS" and state.get("current_context", {}).get("pending_action"):
+            errors.append("BUSINESS_STATUS PASS requires no unresolved pending action")
+        if state.get("phase") not in ("REPORTING", "COMPLETED"):
+            errors.append("state must be REPORTING or COMPLETED during report validation")
+        cleanup_status = state.get("cleanup", {}).get("status")
+        if cleanup_status not in ("COMPLETED", "PARTIAL"):
+            errors.append("cleanup protocol is not complete")
+        if cleanup_status == "PARTIAL" and status != "ERROR":
+            errors.append("partial cleanup requires overall STATUS ERROR")
+        if status == "PASS" and cleanup_status != "COMPLETED":
+            errors.append("overall PASS requires completed cleanup")
+        state_report = state.get("report_path")
+        if not state_report or Path(state_report).resolve() != path:
+            errors.append("report path does not match state.report_path")
+        created_at = parse_time(state.get("created_at", ""), "state.created_at", errors)
+        if start_time is not None and created_at is not None and start_time != created_at:
+            errors.append("START_TIME must equal state.created_at")
     return errors
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report")
+    parser.add_argument("--state")
     args = parser.parse_args()
     path = Path(args.report).resolve()
     try:
         values = parse_header(path)
-        errors = validate(path, values)
+        state = None
+        if args.state:
+            with Path(args.state).open("r", encoding="utf-8") as handle:
+                state = json.load(handle)
+        errors = validate(path, values, state)
     except Exception as error:
         errors = [str(error)]
-    result = {"report": str(path), "valid": not errors, "errors": errors}
+    result = {"report": str(path), "state": args.state, "valid": not errors, "errors": errors}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if not errors else 1
 

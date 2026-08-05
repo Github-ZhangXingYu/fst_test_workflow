@@ -47,7 +47,6 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 ```text
 .workflow/modules/<实际模块>/
 .workflow/state/
-.workflow/feedback/
 ```
 
 更新已集成版本时，先比较再替换框架文件；不得覆盖实际模块的 `module.json`、`TESTING.md`、本地配置或历史运行产物。
@@ -56,10 +55,10 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 
 如果 `fst/.claude/CLAUDE.md` 已存在，必须执行语义融合，不能覆盖，也不能把源文件全文简单追加到末尾：
 
-1. 备份目标 `CLAUDE.md`；
+1. 在读取结果或系统临时目录中保留目标 `CLAUDE.md` 原文用于核对，不在 FST 中留下 `.bak` 等备份文件；
 2. 完整读取源、目标两份文件；
 3. 以 FST 已有的项目事实、构建规范、安全规则和团队约定为主；
-4. 把 test-workflow 的命令、模块接入、Agent编排、FIFO/日志、状态、报告和职责边界分别合并到目标文件中相应章节；
+4. 把 test-workflow 的命令、模块接入、Agent编排、FIFO/日志、强制生命周期、状态、报告和职责边界分别合并到目标文件中相应章节；
 5. 已有测试章节语义相同则去重并更新，不制造第二套重复规则；
 6. 发现事实冲突时不要自行选择，向用户列出冲突后再处理；
 7. 再次集成时识别已经存在的 test-workflow 规则，只更新变化部分，保证幂等；
@@ -85,7 +84,9 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 4. `python3 .workflow/scripts/state.py --help` 可运行；
 5. `python3 .workflow/scripts/process_io.py --help` 可运行；
 6. `python3 .workflow/scripts/validate_report.py --help` 可运行；
-7. `.workflow/state/` 与运行报告不会污染 git 状态；
-8. 选择一个模块运行 `/test-workflow-init <module>`，由模块负责人完成接入验收。
+7. `.workflow/config/lifecycle.md` 已存在，且 `/test-workflow` 明确要求完整读取；
+8. `.workflow/state/` 与运行报告不会污染 git 状态；
+9. 执行 `python3 .workflow/scripts/test_state.py`，基础生命周期回归通过；
+10. 选择一个模块运行 `/test-workflow-init <module>`，由模块负责人完成接入验收。
 
 最后向用户提交集成摘要和目标仓库 diff；不要替用户提交 git commit。

@@ -1,6 +1,5 @@
 # FST 模块业务测试工作流运行产物
 .workflow/state/
-.workflow/feedback/*.md
 
 # Python（模块可选辅助脚本）
 __pycache__/
