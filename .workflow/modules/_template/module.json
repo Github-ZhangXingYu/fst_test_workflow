@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "module": "<module>",
+  "status": "DRAFT",
+  "last_verified_at": null,
+  "paths": {
+    "business_source": "service/<module>",
+    "test_source": "TODO",
+    "build_root": "TODO",
+    "service_log_root": "TODO(通常可能为 product/log，必须实际确认)",
+    "test_log_root": "TODO(通常可能为 product/bin/log，必须实际确认)"
+  },
+  "programs": [
+    {
+      "id": "s_xds",
+      "kind": "infrastructure",
+      "role": "ant 名字服务",
+      "process_match": "TODO",
+      "binary": "TODO",
+      "working_directory": "TODO",
+      "argv": [
+        "TODO"
+      ],
+      "start_after": [],
+      "reuse_policy": "allowed_if_healthy",
+      "input_mode": "none",
+      "log_globs": [
+        "TODO"
+      ],
+      "stop_command": null
+    },
+    {
+      "id": "<program-id>",
+      "kind": "service|test_program|market_simulator|infrastructure",
+      "role": "TODO",
+      "process_match": "TODO",
+      "binary": "TODO",
+      "working_directory": "TODO",
+      "argv": [
+        "TODO"
+      ],
+      "start_after": [
+        "s_xds"
+      ],
+      "reuse_policy": "never|allowed_if_healthy|requires_existing_control_channel",
+      "input_mode": "fifo|pty|tmux|none",
+      "log_globs": [
+        "TODO"
+      ],
+      "stop_command": null
+    }
+  ],
+  "limits": {
+    "readiness_hard_timeout_seconds": null,
+    "interaction_hard_timeout_seconds": null,
+    "run_hard_timeout_seconds": null
+  }
+}

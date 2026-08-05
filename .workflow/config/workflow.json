@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "workflow_name": "test-workflow",
+  "id": {
+    "format": "<module>_YYYYMMDD_HHMMSS",
+    "collision_suffix": "_NN"
+  },
+  "paths": {
+    "state_root": ".workflow/state",
+    "feedback_root": ".workflow/feedback",
+    "module_root": ".workflow/modules"
+  },
+  "path_hints": {
+    "service_logs": "product/log",
+    "test_program_logs": "product/bin/log",
+    "note": "仅用于 init 搜索，接入每个模块时必须确认真实路径"
+  },
+  "interaction": {
+    "preferred_input": "fifo",
+    "fallback_inputs": [
+      "pty",
+      "tmux"
+    ],
+    "result_source": "program_logs",
+    "temporary_resource_location": ".workflow/state/<TEST_WORKFLOW_ID>"
+  },
+  "limits": {
+    "service_start_max_attempts": 2,
+    "environment_retry_max": 1,
+    "test_asset_adjustment_max_rounds": 2,
+    "default_observation_interval_seconds": 5,
+    "default_readiness_hard_timeout_seconds": 300,
+    "default_interaction_hard_timeout_seconds": 600,
+    "default_run_hard_timeout_seconds": 1800,
+    "max_log_slice_bytes": 16384
+  },
+  "module_statuses": [
+    "DRAFT",
+    "UNVERIFIED",
+    "READY"
+  ],
+  "result_statuses": [
+    "PASS",
+    "FAIL",
+    "BLOCKED",
+    "ERROR",
+    "TIMEOUT"
+  ],
+  "event_types": [
+    "READY",
+    "PROGRESS",
+    "ACTION_RESULT",
+    "FAILED",
+    "EXITED"
+  ],
+  "process_policy": {
+    "ownership_values": [
+      "reused",
+      "started_by_workflow"
+    ],
+    "stop_only_owned": true,
+    "verify_pid_identity_before_stop_or_resume": true,
+    "allow_broad_name_kill": false,
+    "reuse_interactive_program_only_with_existing_control_channel": true
+  },
+  "code_policy": {
+    "modify_business_code": false,
+    "modify_test_assets_only_after_confirmation": true,
+    "business_failure_action": "report_only"
+  }
+}

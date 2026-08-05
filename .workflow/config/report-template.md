@@ -1,0 +1,66 @@
+TEST_WORKFLOW_RESULT_V1
+TEST_WORKFLOW_ID: <module_YYYYMMDD_HHMMSS>
+STATUS: <PASS|FAIL|BLOCKED|ERROR|TIMEOUT>
+MODULE: <module>
+SCOPE: <default|acceptance|scenario>
+CODE_REVISION: <git-commit-and-dirty-state|UNKNOWN>
+START_TIME: <ISO-8601>
+END_TIME: <ISO-8601>
+TOTAL: <number|UNKNOWN>
+PASSED: <number|UNKNOWN>
+FAILED: <number|UNKNOWN>
+SKIPPED: <number|UNKNOWN>
+SUMMARY: <单行摘要>
+END_TEST_WORKFLOW_RESULT
+
+# `<module>` 测试工作流报告
+
+## 测试需求与代码分析
+
+- 用户需求：
+- 代码版本/改动：
+- 受影响的 RPC 与业务场景：
+
+## 场景结果
+
+| 场景 | 结果 | 关键证据 |
+|------|------|----------|
+| | | |
+
+## 程序与时序
+
+| 程序 | 处理方式 | Agent ID | 启动/复用 | 就绪 | 停止/保留 |
+|------|----------|----------|-----------|------|-----------|
+| | `reused / started_by_workflow` | | | | |
+
+## 交互记录
+
+| 时间 | 程序 | 输入/动作摘要 | 观察结果 |
+|------|------|---------------|----------|
+| | | | |
+
+不得在报告中记录密码、token、真实账号或其他敏感输入原文。
+
+## 日志与证据
+
+| 程序 | 日志路径 | 本次分析范围 | 关键位置 |
+|------|----------|--------------|----------|
+| | | | |
+
+## 问题与分析
+
+无，或填写业务失败、环境阻塞、测试资产问题、工作流错误或超时。业务失败只记录和报告，不修改业务模块代码。
+
+## 测试资产调整
+
+无，或填写经用户确认后对测试程序/测试用例进行的调整和重测结果。
+
+## 清理结果
+
+- 本次启动并已停止的程序：
+- 测试前已运行并保持不变的程序：
+- 清理失败：
+
+## 未确认事项
+
+- 无

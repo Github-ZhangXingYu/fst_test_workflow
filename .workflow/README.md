@@ -1,74 +1,46 @@
-# FST 模块业务测试工作流
-
-本目录保存模块接入说明、报告规范、运行状态和工作流反馈。
+# FST 测试工作流
 
 ## 使用入口
 
 ```text
-/test-module-init <模块>   # 首次接入：生成 TESTING.md 草案
-/test-module <模块>        # 运行模块默认业务测试
-/test-module <模块> <范围> # 运行指定测试程序、套件或场景
+/test-workflow-init <模块> [特殊测试备注]
+/test-workflow <模块> [测试范围或业务需求]
+/test-workflow --resume <TEST_WORKFLOW_ID>
+/test-workflow --cleanup <TEST_WORKFLOW_ID>
 ```
 
-## 接入方式
+## 工作方式
 
-每个模块至少提供：
+主 Claude 会话负责测试全局时序，为需要持续理解和交互的程序创建独立子 Agent。子 Agent通过 FIFO/PTY控制程序、增量读取实际日志，并用结构化事件向主控报告；主控结合所有程序事件推进业务场景。
+
+模块接入信息由两部分组成：
 
 ```text
-.workflow/modules/<模块>/TESTING.md
+.workflow/modules/<module>/module.json
+.workflow/modules/<module>/TESTING.md
 ```
 
-复制 `_template/TESTING.md` 后，由 Claude Code 和模块负责人共同填写。
-
-模块可以继续使用任何适合自己的测试方式：
-
-- C++/GoogleTest RPC 集成测试；
-- YAML 或其他数据驱动测试；
-- 异步/MQ/行情模拟测试；
-- gmock 柜台插件测试；
-- 纯 C++ 单元测试；
-- 模块已有的专用测试程序。
-
-工作流不强制把所有测试改成同一种形式，只统一接入信息和最终报告头。
-
-## 运行原则
-
-1. Claude Code 读取模块说明和现场代码后直接执行 Linux 命令。
-2. 已运行的服务默认复用。
-3. 缺少的服务按模块说明启动。
-4. 测试结束只停止本次新启动的服务。
-5. 服务日志和测试日志保留在各自原目录。
-6. Claude Code 根据本次测试时间窗口分析日志并写报告。
-7. 测试程序或用例需要调整时，先获得用户确认。
+接入问题尽量在 init 和首次接入验收中解决。正式测试主要执行、观察和报告，只在测试资产不适合时提出调整方案。
 
 ## 目录
 
 ```text
 .workflow/
-├── README.md
-├── modules/
-│   ├── README.md
-│   ├── _template/TESTING.md
-│   └── <module>/TESTING.md
-├── standards/
-│   └── RESULT_FORMAT.md
-├── templates/
-│   └── module_result.md
-├── state/                   # 运行时临时记录，gitignore
-├── reports/                 # 模块测试报告，gitignore
-└── feedback/                # 工作流本身的内网运行反馈
+├── config/       # 全局配置和报告模板
+├── modules/      # 模块确定配置与业务测试说明
+├── scripts/      # 状态、进程/FIFO/日志及报告校验
+├── state/        # <TEST_WORKFLOW_ID>/ 本次状态和临时资源，不提交
+└── feedback/     # <TEST_WORKFLOW_ID>.md 最终报告，不提交
 ```
 
-## 当前边界
+`TEST_WORKFLOW_ID` 已包含模块前缀，例如 `signals_20260717_124300`。
 
-当前阶段解决“拉起模块最小业务系统并完成回归测试”。
+## 责任边界
 
-以下能力暂不属于主流程：
+- 工作流可启动/复用服务、操作测试程序、分析代码和日志；
+- 业务结果错误记为 `FAIL` 并报告；
+- 工作流不修改业务模块代码；
+- 测试程序和测试用例仅在用户确认后调整；
+- 测试结束只停止本次工作流启动的进程。
 
-- 按函数生成测试；
-- 强制覆盖率门槛；
-- 为覆盖率自动补测试；
-- 用 CodeGraph 决定跨服务业务影响；
-- 自动修改生产代码。
-
-接口变更影响分析将在模块接入和运行流程稳定后单独建设。
+详细规则由 `.claude/CLAUDE.md`、两个命令文件及模块接入资料共同定义。

@@ -1,0 +1,6 @@
+/state/
+/feedback/*.md
+/modules/**/local.*
+/modules/**/secrets.*
+__pycache__/
+*.pyc

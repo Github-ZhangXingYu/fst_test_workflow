@@ -1,145 +1,91 @@
-# FST 模块业务测试工作流——集成指南
+# test-workflow 集成到 FST 的指导
 
-## 1. 放置位置
-
-将本仓库内容合并到 FST 根目录：
+本文件供内网 Claude Code 阅读并执行集成。源工作流仓库与 FST 通常位于同一级目录，例如：
 
 ```text
-fst/
-├── .claude/
-├── .workflow/
-├── service/
-├── tests/
-├── product/
-└── CMakeLists.txt
+workspace/
+├── fst_test_workflow/
+├── fst/
+├── ant/
+└── protocol/
 ```
 
-所有工作流路径统一为 `.workflow/`。
+开始前先确认源仓库和目标 FST 的绝对路径，不根据当前目录名称猜测。
 
-如果 FST 已有 `.claude/CLAUDE.md` 或 `settings.json`，应合并内容，不要直接覆盖项目已有规则。
+## 1. 集成范围
 
-## 2. 接入模块
-
-在内网 Claude Code 中运行：
+只把以下两个目录的工作流能力集成到 FST 根目录：
 
 ```text
-/test-module-init <模块>
+fst_test_workflow/.claude/  -> fst/.claude/
+fst_test_workflow/.workflow/ -> fst/.workflow/
 ```
 
-Claude Code 会读取：
+不要复制源仓库根目录的：
 
-- FST 模块源码；
-- tests 下的现有测试；
-- CMake 和编译产物；
-- ant/protocol 等同级仓库；
-- 当前 Linux 进程和环境。
+- `.gitignore`
+- `INTEGRATION_GUIDE.md`
+- 其他 README、背景说明或源仓库管理文件
 
-然后生成：
+不要使用一次递归复制覆盖整个目标目录。FST 中原有 `.claude` 规则和已经接入的模块都属于目标项目内容。
+
+## 2. 合并 `.workflow`
+
+框架维护的内容可以按差异更新：
 
 ```text
-.workflow/modules/<模块>/TESTING.md
+.workflow/README.md
+.workflow/.gitignore
+.workflow/config/
+.workflow/scripts/
+.workflow/modules/_template/
+.workflow/modules/README.md
 ```
 
-文档中无法可靠确认的内容会标为：
+目标项目维护的内容必须保留：
 
 ```text
-TODO(模块负责人确认)
+.workflow/modules/<实际模块>/
+.workflow/state/
+.workflow/feedback/
 ```
 
-模块负责人主要确认：
+更新已集成版本时，先比较再替换框架文件；不得覆盖实际模块的 `module.json`、`TESTING.md`、本地配置或历史运行产物。
 
-- 业务测试范围；
-- 服务依赖和启动顺序；
-- 测试程序和测试场景；
-- 服务日志与测试日志路径；
-- 配置、账号、数据、交易时段和副作用；
-- 测试成功与失败的业务判据。
+## 3. 语义融合 `CLAUDE.md`
 
-确认完成后，该模块即具备运行条件。
+如果 `fst/.claude/CLAUDE.md` 已存在，必须执行语义融合，不能覆盖，也不能把源文件全文简单追加到末尾：
 
-## 3. 运行测试
+1. 备份目标 `CLAUDE.md`；
+2. 完整读取源、目标两份文件；
+3. 以 FST 已有的项目事实、构建规范、安全规则和团队约定为主；
+4. 把 test-workflow 的命令、模块接入、Agent编排、FIFO/日志、状态、报告和职责边界分别合并到目标文件中相应章节；
+5. 已有测试章节语义相同则去重并更新，不制造第二套重复规则；
+6. 发现事实冲突时不要自行选择，向用户列出冲突后再处理；
+7. 再次集成时识别已经存在的 test-workflow 规则，只更新变化部分，保证幂等；
+8. 完成后展示 diff 摘要，说明新增、更新、保留和待确认内容。
 
-```text
-/test-module <模块>
-/test-module <模块> <测试程序、套件或业务场景>
-```
+如果目标没有合适章节，可以新建一个紧凑的“测试工作流（test-workflow）”章节，但仍应与目标原有内容去重。
 
-工作流将：
+## 4. 合并 `.claude` 其他内容
 
-1. 读取 `TESTING.md`；
-2. 使用 `ps aux`、`pgrep` 等命令检查服务；
-3. 默认复用已运行服务；
-4. 按文档启动缺少的服务；
-5. 运行现有测试程序；
-6. 分析测试输出、测试日志和服务日志；
-7. 必要时提出测试调整方案；
-8. 停止本次新启动的服务；
-9. 写模块测试报告。
+- `commands/test-workflow*.md` 和 `agents/test-workflow-*.md` 使用统一前缀，逐文件比较后合并；
+- 目标存在同名且有本地修改的文件时，不直接覆盖，保留本地事实并合入框架变化；
+- `settings.json` 必须按 JSON 结构合并 hooks、permissions 等字段，不能覆盖整个文件；
+- PostToolUse hook 已存在时，把 test-workflow 提醒作为独立项加入并去重；
+- 不改变目标已有 Claude Code 权限、MCP 和内网工具配置。
 
-报告位于：
+## 5. 集成后验证
 
-```text
-.workflow/reports/<run_id>_<module>.md
-```
+至少执行以下检查：
 
-## 4. 测试程序要求
+1. `git diff` 中没有源仓库根目录文档或 `.gitignore` 被复制进 FST；
+2. FST 原有 `CLAUDE.md` 规则仍然存在，没有重复追加整份工作流文档；
+3. `/test-workflow-init` 和 `/test-workflow` 可以被 Claude Code发现；
+4. `python3 .workflow/scripts/state.py --help` 可运行；
+5. `python3 .workflow/scripts/process_io.py --help` 可运行；
+6. `python3 .workflow/scripts/validate_report.py --help` 可运行；
+7. `.workflow/state/` 与运行报告不会污染 git 状态；
+8. 选择一个模块运行 `/test-workflow-init <module>`，由模块负责人完成接入验收。
 
-测试程序不必自行生成完整报告，只需提供现有可判断的信息，例如：
-
-- 退出码；
-- gtest 控制台输出；
-- gtest JSON/XML；
-- 测试程序自己的日志；
-- 业务响应和断言结果。
-
-最终模块报告由执行测试的 Claude Code 生成。
-
-新测试程序建议：
-
-- 每个场景具有稳定标识；
-- 对关键业务字段做明确断言；
-- 超时后返回非零退出码；
-- 日志中包含场景标识和失败原因；
-- gtest 程序尽量支持 `--gtest_filter` 和 `--gtest_output`。
-
-## 5. 日志
-
-服务进程和测试程序继续使用各自原有日志目录。
-
-模块接入文档需要分别记录：
-
-- 服务日志目录或文件匹配规则；
-- 测试日志目录或文件匹配规则。
-
-工作流记录本次测试起止时间，只分析该时间窗口内新增的日志，并在报告中引用原始路径。
-
-## 6. 服务生命周期
-
-- 已经运行的服务默认复用；
-- 测试结束不停止复用的服务；
-- 只停止本次工作流启动的服务；
-- 优先使用模块说明中的正常停止方式；
-- 禁止用模糊名称批量停止所有 `s_` 进程；
-- ant 名字服务进程为 `s_xds`。
-
-## 7. 修改测试
-
-现有测试程序和测试用例允许修改。
-
-Claude Code 必须先说明：
-
-- 为什么需要调整；
-- 修改哪些文件；
-- 新的业务判定是什么；
-- 如何重新编译和重跑。
-
-用户确认后才能修改。
-
-## 8. 运行产物
-
-```text
-.workflow/state/     # 本次运行的临时记录
-.workflow/reports/   # 标准模块测试报告
-```
-
-这两个目录应加入 `.gitignore`。模块接入文档和规范需要提交版本管理。
+最后向用户提交集成摘要和目标仓库 diff；不要替用户提交 git commit。

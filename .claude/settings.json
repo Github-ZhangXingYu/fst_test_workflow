@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -c 'import json,sys; d=json.load(sys.stdin); p=d.get(\"tool_input\",{}).get(\"file_path\",\"\").replace(\"\\\\\",\"/\"); parts=p.split(\"/\"); ok=\"service\" in parts and p.endswith((\".cpp\",\".h\",\".hpp\",\".cc\",\".cxx\",\".hxx\")); m=parts[parts.index(\"service\")+1] if ok and parts.index(\"service\")+1<len(parts) else \"\"; print(json.dumps({\"systemMessage\":\"检测到 service/%s 代码变更。该模块接入后可运行 /test-module %s 进行业务回归测试。\"%(m,m)},ensure_ascii=False)) if m else None'"
+            "command": "python3 -c 'import json,sys; d=json.load(sys.stdin); p=d.get(\"tool_input\",{}).get(\"file_path\",\"\").replace(\"\\\\\",\"/\"); parts=p.split(\"/\"); ok=\"service\" in parts and p.endswith((\".cpp\",\".h\",\".hpp\",\".cc\",\".cxx\",\".hxx\")); m=parts[parts.index(\"service\")+1] if ok and parts.index(\"service\")+1<len(parts) else \"\"; print(json.dumps({\"systemMessage\":\"检测到 service/%s 代码变更。该模块接入并验收后，可运行 /test-workflow %s 做业务测试并报告结果。\"%(m,m)},ensure_ascii=False)) if m else None'"
           }
         ]
       }
