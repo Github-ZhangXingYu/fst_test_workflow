@@ -1,4 +1,5 @@
 /state/
+/reports/*.md
 /modules/**/local.*
 /modules/**/secrets.*
 __pycache__/

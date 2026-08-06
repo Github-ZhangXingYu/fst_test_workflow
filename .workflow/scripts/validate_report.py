@@ -79,8 +79,8 @@ def validate(path, values, state=None):
         errors.append("invalid TEST_WORKFLOW_ID format")
     if not workflow_id.startswith(module + "_"):
         errors.append("TEST_WORKFLOW_ID must start with MODULE prefix")
-    if path.name != "report.md" or path.parent.name != workflow_id:
-        errors.append("report path must be <TEST_WORKFLOW_ID>/report.md")
+    if path.name != workflow_id + ".md" or path.parent.name != "reports":
+        errors.append("report path must be .workflow/reports/<TEST_WORKFLOW_ID>.md")
     if status not in STATUSES:
         errors.append("invalid STATUS")
     if business_status not in BUSINESS_STATUSES:

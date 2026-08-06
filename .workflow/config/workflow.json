@@ -9,6 +9,7 @@
   },
   "paths": {
     "state_root": ".workflow/state",
+    "reports_root": ".workflow/reports",
     "module_root": ".workflow/modules"
   },
   "path_hints": {

@@ -20,6 +20,9 @@ class StateProtocolTest(unittest.TestCase):
         self.state_root = self.root / "state"
         self.config = self.root / "workflow.json"
         self.config.write_text(json.dumps({
+            "paths": {
+                "reports_root": str(self.root / "reports"),
+            },
             "limits": {
                 "service_start_max_attempts": 2,
                 "environment_retry_max": 1,
@@ -85,7 +88,7 @@ class StateProtocolTest(unittest.TestCase):
         cursor = state["agents"]["agent-1"]["programs"]["svc"]
         self.assertEqual(cursor["last_log_offset"], 10)
 
-    def test_v2_report_finishes_inside_run_directory(self):
+    def test_v2_report_finishes_in_reports_directory(self):
         created = self.run_state(
             "new", "--module", "conditions", "--scope", "default",
             "--config", str(self.config),
@@ -111,7 +114,7 @@ class StateProtocolTest(unittest.TestCase):
         run_dir = Path(created["run_dir"])
         state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
         report = Path(state["report_path"])
-        self.assertEqual(report, run_dir / "report.md")
+        self.assertEqual(report, self.root / "reports" / (workflow_id + ".md"))
         report.write_text("\n".join([
             "TEST_WORKFLOW_RESULT_V2",
             "TEST_WORKFLOW_ID: {}".format(workflow_id),

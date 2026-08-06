@@ -13,7 +13,7 @@
 /test-workflow --cleanup <TEST_WORKFLOW_ID>
 ```
 
-模块首次使用前运行 init，并建议立即完成一次“接入验收”。
+模块首次使用前运行init。AI调研和人工确认完成后，init会用选项框询问是否立即开始接入验收。
 
 ## 模块接入契约
 
@@ -27,7 +27,9 @@
 - `module.json` 保存已确认的路径、命令、程序、日志、输入模式和超时；
 - `TESTING.md` 保存业务链路、程序角色、交互步骤、语义检查点和特殊备注；
 - 不确定的信息保留 `TODO(模块负责人确认)`，不要猜测；
-- 状态依次为 `DRAFT`、`UNVERIFIED`、`READY`；完整接入验收通过后才标记 `READY`。
+- `DRAFT` 表示关键接入信息尚未人工确认，禁止测试；
+- `UNVERIFIED` 表示关键事实已确认，只允许acceptance接入验收；
+- `READY` 表示接入验收总体PASS，允许正式测试；非阻塞TODO可以保留。
 
 init 可以检查现场进程，但不得记录“某时刻发现服务正在运行”，也不得假设正式测试时仍会运行。名字服务进程为 `s_xds`。
 
@@ -49,7 +51,7 @@ signals_20260717_124300_01  # 同秒冲突
 其中包括 `state.json`、`events.jsonl`、FIFO、控制台补充输出及进程信息。最终报告为：
 
 ```text
-.workflow/state/<TEST_WORKFLOW_ID>/report.md
+.workflow/reports/<TEST_WORKFLOW_ID>.md
 ```
 
 状态、事件、Agent任务、脚本参数和报告必须使用同一个完整 ID。
@@ -69,14 +71,14 @@ new → DISCOVERING → PLANNING → STARTING
 
 ## 主控与程序子 Agent
 
-执行 `/test-workflow` 的主会话就是 orchestrator。主控直接创建程序控制子 Agent，避免形成不能继续派生 Agent 的嵌套编排器。
+执行 `/test-workflow` 时，main创建独立的 `test-workflow-orchestrator` 主控Agent。main只转交用户决定和展示关键进度；独立主控直接创建程序控制子Agent，避免开发工作流和测试日志共同占用main上下文。
 
 - 每个复杂、交互式程序由一个子 Agent负责；简单基础服务可以合并；
 - 子 Agent理解本程序代码、控制输入、增量读取日志并判断局部状态；
 - 子 Agent之间不通信，只向主控报告；
 - 主控使用工具返回的 `agent_id` 恢复和通信，不依赖显示名称；
 - 一个Agent管理多个简单程序时，序号和日志游标按 `(agent_id, program_id)` 分别保存；
-- 主控是 `state.json` 和 `events.jsonl` 的唯一写入者；
+- 独立主控是 `state.json`、`events.jsonl` 和报告的唯一写入者；
 - 子 Agent只返回摘要、日志路径、偏移和关键证据，不回传大段日志。
 
 事件到达顺序不等于发生顺序。主控必须结合场景步骤、动作 ID、`observed_at`、`source_seq`、程序标识和日志偏移还原时序。
@@ -86,7 +88,7 @@ new → DISCOVERING → PLANNING → STARTING
 ## 交互与日志
 
 - 默认通过本次 state 目录中的命名 FIFO 向程序 stdin 输入；
-- init 必须真实验证 FIFO，程序依赖终端行为时改用 PTY/tmux；
+- init只从代码分析FIFO/TTY可行性；人工确认后的acceptance才真实验证输入方式，程序依赖终端行为时改用PTY/tmux；
 - 服务日志常见于 `product/log`，测试程序日志常见于 `product/bin/log`，但每个模块必须确认实际路径；
 - 日志是结果和状态的主要输出，按本次起始偏移/时间窗口增量分析，并处理轮转或截断；
 - 使用“观察—判断—操作”循环，固定观察间隔不能代替语义就绪判断。
@@ -122,6 +124,6 @@ new → DISCOVERING → PLANNING → STARTING
 
 ## 报告
 
-Claude 负责撰写报告，测试程序只需提供自身日志、输出和业务结果。报告头遵守 `.workflow/config/report-template.md`，最终使用 `state.py validate-report` 同时校验报告语义和state一致性。
+独立主控Agent负责撰写报告，测试程序只需提供自身日志、输出和业务结果。报告头遵守 `.workflow/config/report-template.md`，最终使用 `state.py validate-report` 同时校验报告语义和state一致性。
 
 总体状态为 `PASS / FAIL / BLOCKED / ERROR / TIMEOUT`，业务状态独立为 `PASS / FAIL / NOT_RUN / UNKNOWN`。清理失败时总体状态必须是 `ERROR`，但保留实际业务状态。报告正文记录业务场景、程序时序、交互摘要、Agent ID、原始日志路径、关键证据和清理结果，不复制无关长日志或敏感输入。

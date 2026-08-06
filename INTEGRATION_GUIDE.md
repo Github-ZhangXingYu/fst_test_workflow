@@ -47,6 +47,7 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 ```text
 .workflow/modules/<实际模块>/
 .workflow/state/
+.workflow/reports/
 ```
 
 更新已集成版本时，先比较再替换框架文件；不得覆盖实际模块的 `module.json`、`TESTING.md`、本地配置或历史运行产物。
@@ -80,13 +81,14 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 
 1. `git diff` 中没有源仓库根目录文档或 `.gitignore` 被复制进 FST；
 2. FST 原有 `CLAUDE.md` 规则仍然存在，没有重复追加整份工作流文档；
-3. `/test-workflow-init` 和 `/test-workflow` 可以被 Claude Code发现；
+3. `/test-workflow-init`、`/test-workflow` 和 `test-workflow-orchestrator` 可以被Claude Code发现；
 4. `python3 .workflow/scripts/state.py --help` 可运行；
 5. `python3 .workflow/scripts/process_io.py --help` 可运行；
 6. `python3 .workflow/scripts/validate_report.py --help` 可运行；
 7. `.workflow/config/lifecycle.md` 已存在，且 `/test-workflow` 明确要求完整读取；
-8. `.workflow/state/` 与运行报告不会污染 git 状态；
+8. `.workflow/state/` 与 `.workflow/reports/*.md` 不会污染 git 状态；
 9. 执行 `python3 .workflow/scripts/test_state.py`，基础生命周期回归通过；
-10. 选择一个模块运行 `/test-workflow-init <module>`，由模块负责人完成接入验收。
+10. 确认内网Agent工具允许 `test-workflow-orchestrator` 创建 `test-workflow-program-controller` 子Agent并用Agent ID通信；
+11. 选择一个模块运行 `/test-workflow-init <module>`，确认先人工复核、再由选项决定是否开始接入验收。
 
 最后向用户提交集成摘要和目标仓库 diff；不要替用户提交 git commit。

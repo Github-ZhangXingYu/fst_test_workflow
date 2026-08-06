@@ -1,6 +1,6 @@
 # test-workflow 生命周期协议
 
-本协议约束所有模块共同的运行登记、计数、恢复、清理和报告。模块业务步骤仍由 Claude 根据 `TESTING.md` 和现场日志判断，但不得绕过本协议。
+本协议约束所有模块共同的运行登记、计数、恢复、清理和报告。独立主控Agent根据 `TESTING.md` 和现场日志判断业务步骤，但不得绕过本协议。
 
 以下命令均从 FST 根目录执行，`<ID>` 表示完整 `TEST_WORKFLOW_ID`。
 
@@ -79,7 +79,7 @@ python3 .workflow/scripts/state.py register-program \
   --ownership <started_by_workflow|reused> --command '<exact command>'
 ```
 
-`process_io.py launch` 会先在本次state目录写入 `launch.<program>.<pid>.json` 回执。主控必须立即根据回执执行 `register-program`；如果主会话在两步之间中断，`resume-plan` 会把它列入 `unregistered_launch_receipts`，恢复时先核对并补登记。
+`process_io.py launch` 会先在本次state目录写入 `launch.<program>.<pid>.json` 回执。主控Agent必须立即根据回执执行 `register-program`；如果主控在两步之间中断，`resume-plan` 会把它列入 `unregistered_launch_receipts`，恢复时先核对并补登记。
 
 创建程序控制子 Agent 后，使用工具实际返回的 `agent_id` 登记。一个 Agent管理多个简单程序时，每个程序都要单独登记：
 
@@ -208,7 +208,7 @@ python3 .workflow/scripts/state.py transition --id <ID> --phase REPORTING
 
 报告文件必须直接以 `TEST_WORKFLOW_RESULT_V2` 开头，不要在头部之前添加Markdown标题或代码围栏；头部字段顺序与 `.workflow/config/report-template.md` 完全一致。
 
-写完 `.workflow/state/<ID>/report.md` 后：
+写完 `.workflow/reports/<ID>.md` 后：
 
 ```text
 python3 .workflow/scripts/state.py validate-report --id <ID>

@@ -153,10 +153,13 @@ def command_new(args):
             raise ValueError("invalid workflow limit: {}".format(key))
 
     state_root = Path(args.state_root).resolve()
+    reports_root = Path(config.get("paths", {}).get("reports_root", ".workflow/reports")).resolve()
+    reports_root.mkdir(parents=True, exist_ok=True)
     base_id = "{}_{}".format(module, datetime.now().strftime("%Y%m%d_%H%M%S"))
     workflow_id = base_id
     suffix = 1
-    while (state_root / workflow_id).exists():
+    while ((state_root / workflow_id).exists() or
+           (reports_root / (workflow_id + ".md")).exists()):
         workflow_id = "{}_{:02d}".format(base_id, suffix)
         suffix += 1
 
@@ -210,7 +213,7 @@ def command_new(args):
             "reason": None,
             "set_at": None,
         },
-        "report_path": str(run_dir / "report.md"),
+        "report_path": str(reports_root / (workflow_id + ".md")),
         "report_validation": {
             "status": "NOT_VALIDATED",
             "report_path": None,

@@ -11,7 +11,7 @@
 
 ## 工作方式
 
-主 Claude 会话负责测试全局时序，为需要持续理解和交互的程序创建独立子 Agent。子 Agent通过 FIFO/PTY控制程序、增量读取实际日志，并用结构化事件向主控报告；主控结合所有程序事件推进业务场景。
+main创建独立测试主控Agent并只转交用户决定与关键进度。主控Agent负责全局时序，为需要持续理解和交互的程序创建子Agent；程序子Agent通过FIFO/PTY控制程序、增量读取日志，并用结构化事件向主控报告。
 
 所有模块共用的phase、登记、计数、恢复、清理和报告规则由 `.workflow/config/lifecycle.md` 强制约束。业务流程可以灵活，基础生命周期不能由 Claude 临场省略。
 
@@ -22,7 +22,7 @@
 .workflow/modules/<module>/TESTING.md
 ```
 
-接入问题尽量在 init 和首次接入验收中解决。正式测试主要执行、观察和报告，只在测试资产不适合时提出调整方案。
+init先完成AI调研和人工确认，可按用户选择执行最小编译并直接开始接入验收。正式测试只对READY模块开放。
 
 ## 目录
 
@@ -31,7 +31,8 @@
 ├── config/       # 全局配置、生命周期协议和报告模板
 ├── modules/      # 模块确定配置与业务测试说明
 ├── scripts/      # 状态、进程/FIFO/日志及报告校验
-└── state/        # <TEST_WORKFLOW_ID>/ 本次状态、临时资源和report.md，不提交
+├── state/        # <TEST_WORKFLOW_ID>/ 中间状态、事件和临时资源，不提交
+└── reports/      # <TEST_WORKFLOW_ID>.md 最终报告，不提交
 ```
 
 `TEST_WORKFLOW_ID` 已包含模块前缀，例如 `signals_20260717_124300`。
