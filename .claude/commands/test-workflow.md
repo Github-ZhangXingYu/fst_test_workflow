@@ -38,11 +38,12 @@ argument: 模块名与可选测试需求；也支持 --resume 或 --cleanup TEST
 Agent({
   subagent_type: "test-workflow-orchestrator",
   description: "执行FST模块测试工作流",
+  run_in_background: true,
   prompt: "用户参数: $ARGUMENTS\n模式、模块、范围和代码改动摘要: <main整理的简短交接>"
 })
 ```
 
-记录工具实际返回的主控 `agent_id`，后续只用该ID恢复或通信，不依赖显示名称。
+记录工具实际返回的主控 `agent_id`，立即向该ID补发 `ORCHESTRATOR_AGENT_ID: <实际ID>`。主控把该ID传给程序子Agent，以后所有恢复和通信都使用真实ID，不依赖显示名称。
 
 主控Agent会直接创建 `test-workflow-program-controller` 子Agent，并独占写入 `state.json`、`events.jsonl` 和最终报告。若内网版本不支持子Agent继续创建子Agent，主控必须报告能力阻塞；main不得静默退回为完整编排器。
 

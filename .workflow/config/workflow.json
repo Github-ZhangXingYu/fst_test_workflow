@@ -26,6 +26,13 @@
     "result_source": "program_logs",
     "temporary_resource_location": ".workflow/state/<TEST_WORKFLOW_ID>"
   },
+  "agent_coordination": {
+    "default_programs_per_controller": 1,
+    "status_interval_seconds": 60,
+    "silence_probe_after_seconds": 180,
+    "silence_is_failure": false,
+    "replacement_requires_confirmed_unavailable": true
+  },
   "limits": {
     "service_start_max_attempts": 2,
     "environment_retry_max": 1,

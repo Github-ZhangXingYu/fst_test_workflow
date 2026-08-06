@@ -73,7 +73,7 @@ new → DISCOVERING → PLANNING → STARTING
 
 执行 `/test-workflow` 时，main创建独立的 `test-workflow-orchestrator` 主控Agent。main只转交用户决定和展示关键进度；独立主控直接创建程序控制子Agent，避免开发工作流和测试日志共同占用main上下文。
 
-- 每个复杂、交互式程序由一个子 Agent负责；简单基础服务可以合并；
+- 每个程序默认由一个子Agent独占；只有模块控制卡明确允许时，无交互的被动基础服务才能合并；
 - 子 Agent理解本程序代码、控制输入、增量读取日志并判断局部状态；
 - 子 Agent之间不通信，只向主控报告；
 - 主控使用工具返回的 `agent_id` 恢复和通信，不依赖显示名称；
@@ -81,7 +81,13 @@ new → DISCOVERING → PLANNING → STARTING
 - 独立主控是 `state.json`、`events.jsonl` 和报告的唯一写入者；
 - 子 Agent只返回摘要、日志路径、偏移和关键证据，不回传大段日志。
 
+程序子Agent负责所属程序的启动/复用、FIFO/PTY/tmux、日志、语义等待和停止。主控只登记state、分派动作和协调时序，正常流程不得越权直接操作程序。
+
+子Agent长等待时的状态消息不是硬心跳。沉默只触发无副作用查询；模型仍在running/busy时不替换、不重发动作、不误判业务超时。
+
 事件到达顺序不等于发生顺序。主控必须结合场景步骤、动作 ID、`observed_at`、`source_seq`、程序标识和日志偏移还原时序。
+
+跨程序动作必须使用同一ACTION_ID同时布置发起动作和上下游观察检查点。发生问题时联合相关日志窗口和RPC代码，找出最后成功与首个缺失检查点；根因结论使用 `CONFIRMED / LIKELY / UNDETERMINED`。
 
 所有通过 `process_io.py send` 发送的FIFO输入都要先登记 `pending_action`，确认日志结果后再标记完成。PTY/tmux等其他输入至少对不可安全重复的动作采用同一规则。恢复时如果动作仍为pending，必须先根据日志判断是否已执行，禁止直接重发。
 

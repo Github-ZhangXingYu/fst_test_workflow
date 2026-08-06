@@ -51,6 +51,18 @@ python3 .workflow/scripts/state.py transition --id <ID> --phase STARTING
 
 ## 3. 程序、Agent 与资源登记
 
+每个程序默认由一个 `test-workflow-program-controller` 独占控制。主控在启动或复用程序前先创建子Agent，把主控的真实Agent ID、程序ID、工作流ID和控制卡传给它。由子Agent执行进程检查及 `process_io.py` 操作，主控只调用 `state.py` 登记其回执。
+
+启动新程序的顺序必须是：
+
+1. 主控创建程序子Agent，保留真实 `agent_id`，并立即向该ID补发 `CONTROLLER_AGENT_ID` 与 `ORCHESTRATOR_AGENT_ID`；
+2. 主控先增加该程序启动计数；
+3. 子Agent调用 `process_io.py launch` 并返回持久化launch receipt；
+4. 主控立即 `register-program`，再用刚才的Agent ID执行 `register-agent`；
+5. 主控登记FIFO等临时资源，后续程序操作仍交给同一子Agent。
+
+复用程序时也先创建子Agent，由它用 `process_io.py inspect` 核对PID身份、日志和可控输入通道；然后由主控按 `register-program → register-agent` 登记。
+
 启动新程序前必须先计数：
 
 ```text
@@ -81,7 +93,7 @@ python3 .workflow/scripts/state.py register-program \
 
 `process_io.py launch` 会先在本次state目录写入 `launch.<program>.<pid>.json` 回执。主控Agent必须立即根据回执执行 `register-program`；如果主控在两步之间中断，`resume-plan` 会把它列入 `unregistered_launch_receipts`，恢复时先核对并补登记。
 
-创建程序控制子 Agent 后，使用工具实际返回的 `agent_id` 登记。一个 Agent管理多个简单程序时，每个程序都要单独登记：
+程序登记后，使用工具实际返回的 `agent_id` 登记。只有模块控制卡明确允许时，一个Agent才能管理多个无交互的简单基础服务；每个程序仍要单独登记：
 
 ```text
 python3 .workflow/scripts/state.py register-agent \
@@ -111,7 +123,9 @@ python3 .workflow/scripts/state.py set-context \
   --pending-action <unique-action-id> --program <program-id>
 ```
 
-然后才能向 FIFO/PTY/tmux 输入。日志确认动作完成后：
+然后主控向该程序子Agent下达带同一 `action_id` 的 `EXECUTE_ACTION`，由子Agent向FIFO/PTY/tmux输入并等待本程序的语义结果。主控不直接操作输入通道。
+
+子Agent先调用：
 
 ```text
 python3 .workflow/scripts/process_io.py send \
@@ -120,14 +134,24 @@ python3 .workflow/scripts/process_io.py send \
   --action-id <unique-action-id> --text '<input>'
 ```
 
-之后调用：
+然后由子Agent增量读取所属程序日志。语义完成、失败或硬超时后，子Agent返回结构化回执，主控持久化event；确认动作已结束时再调用：
 
 ```text
 python3 .workflow/scripts/state.py complete-action \
   --id <ID> --action-id <unique-action-id> --summary '<result>'
 ```
 
-使用FIFO时，`process_io.py send` 必须同时传入同一 `--program` 和 `--action-id`。`pending_action` 会绑定程序，脚本会核对程序、FIFO资源和动作，不匹配时拒绝输入。
+使用FIFO时，子Agent调用的 `process_io.py send` 必须同时传入同一 `--program` 和 `--action-id`。`pending_action` 会绑定程序，脚本会核对程序、FIFO资源和动作，不匹配时拒绝输入。
+
+跨程序动作使用联合检查点：主控先向相关上下游子Agent分派同一 `action_id` 的 `OBSERVE_CHECKPOINT`，等待必需观察者返回 `SUMMARY: OBSERVER_ARMED`，再通知发起程序子Agent执行动作。子Agent各自读取所属程序日志，主控根据时间、每程序序号和日志偏移重建RPC因果链。
+
+### Agent状态与沉默
+
+程序子Agent在长等待中尽力定期向主控发送 `CONTROLLER_STATUS_V1`。该状态不是硬实时心跳：模型推理、token吞吐和长工具调用可以导致延迟。
+
+只对正在执行任务的Agent计算沉默，idle Agent不需要心跳。活跃任务超过全局 `silence_probe_after_seconds` 只触发无副作用的状态查询/PING，不触发业务失败、Agent替换或动作重发。工具状态显示Agent仍在running/busy时必须继续等待。只有Agent明确结束/失败/不存在，或无法查询且有其他失联证据，才能恢复或替换。
+
+无法确认旧Agent是否仍在工作时，新Agent只能以观察模式核对PID和日志；在旧Agent失效及pending action结果确认前，不得写输入、启动或停止程序。仅AI控制链路无法确认时使用 `ERROR + BUSINESS_STATUS UNKNOWN`，不误判业务 `TIMEOUT/FAIL`。
 
 子 Agent的每次结构化反馈都使用 `state.py event` 持久化。收到多个Agent反馈时，主控按场景步骤、动作ID、`observed_at`、每程序 `source_seq`、日志inode及偏移解释时序，不按消息到达顺序解释。
 
@@ -170,7 +194,7 @@ python3 .workflow/scripts/state.py transition --id <ID> --phase CLEANING_UP
 - 必须清理的FIFO：删除后标记 `REMOVED`，失败标记 `FAILED`；
 - 明确保留的资源：标记 `RETAINED`。
 
-工作流自有进程和FIFO分别通过精确登记信息处理：
+主控向原程序子Agent分派清理任务，由子Agent根据精确登记信息调用：
 
 ```text
 python3 .workflow/scripts/process_io.py stop \
@@ -181,7 +205,7 @@ python3 .workflow/scripts/process_io.py remove-fifo \
   --id <ID> --run-dir .workflow/state/<ID> --fifo <fifo-path>
 ```
 
-根据命令返回结果再执行下面的 `mark-cleanup`，不得提前标记成功。
+子Agent返回命令结果后，主控再执行下面的 `mark-cleanup`，不得提前标记成功。原Agent已明确失效时，优先创建继承身份和游标的恢复Agent执行清理；只有Agent能力完全不可用的应急情况，主控才能按登记PID身份直接清理，并在报告记录 `CONTROL_TAKEOVER`。
 
 示例：
 
@@ -227,10 +251,10 @@ python3 .workflow/scripts/state.py resume-plan --id <ID>
 
 然后严格按以下顺序恢复：
 
-1. 处理 `unregistered_launch_receipts`，核对仍存活的进程并补做 `register-program`；
-2. 根据 `processes_to_verify` 重新核对每个PID、命令、启动标识和存活状态；
-3. 根据 `agents_to_resume` 使用 `(agent_id, program_id)` 恢复子 Agent及日志游标；不支持按ID恢复时，创建新Agent并传入同一游标；
-4. 如果存在 `pending_action`，先读取动作之后的日志判断它是否已经生效，禁止直接重复发送；
+1. 处理 `unregistered_launch_receipts`，恢复原程序子Agent或创建只读恢复Agent，由它核对进程，主控补做 `register-program`；
+2. 根据 `processes_to_verify` 让对应程序子Agent重新核对每个PID、命令、启动标识和存活状态；
+3. 根据 `agents_to_resume` 使用 `(agent_id, program_id)` 恢复子Agent及日志游标；旧Agent仍为running/busy时只继续等待；不支持按ID恢复且旧Agent已确认失效时，才创建新Agent并传入同一游标；
+4. 如果存在 `pending_action`，由对应程序子Agent先读取动作之后的日志判断它是否已经生效，禁止直接重复发送；
 5. 根据 `next_action` 继续当前phase；处于清理或报告阶段时只继续清理或报告，不返回业务执行；
 6. 恢复判断和任何状态修正都写入事件。
 
@@ -243,4 +267,4 @@ python3 .workflow/scripts/state.py resume-plan --id <ID>
 - 未进入清理：transition到 `CLEANING_UP`；
 - 已在清理：继续未完成项目；
 - 已在报告：不得倒退phase，只报告既有清理结果；
-- 对所有登记实例和资源逐项执行第6节协议，随后继续生成报告并finish。
+- 对所有登记实例和资源逐项恢复对应程序子Agent并执行第6节协议，随后继续生成报告并finish。
