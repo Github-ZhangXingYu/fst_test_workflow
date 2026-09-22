@@ -8,6 +8,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from state import pending_actions
+
 
 START = "TEST_WORKFLOW_RESULT_V2"
 END = "END_TEST_WORKFLOW_RESULT"
@@ -61,6 +63,7 @@ def parse_time(value, field, errors):
         parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is None:
             errors.append("{} must include a timezone".format(field))
+            return None
         return parsed
     except ValueError:
         errors.append("{} is not ISO-8601".format(field))
@@ -75,7 +78,7 @@ def validate(path, values, state=None):
     status = values["STATUS"]
     business_status = values["BUSINESS_STATUS"]
 
-    if not re.match(r"^[A-Za-z0-9_.-]+_\d{8}_\d{6}(?:_\d{2})?$", workflow_id):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+_\d{8}_\d{6}(?:_\d{2,})?", workflow_id):
         errors.append("invalid TEST_WORKFLOW_ID format")
     if not workflow_id.startswith(module + "_"):
         errors.append("TEST_WORKFLOW_ID must start with MODULE prefix")
@@ -140,7 +143,7 @@ def validate(path, values, state=None):
             errors.append("report STATUS does not match state result")
         if state.get("business_status") != business_status:
             errors.append("report BUSINESS_STATUS does not match state")
-        if business_status == "PASS" and state.get("current_context", {}).get("pending_action"):
+        if business_status == "PASS" and pending_actions(state):
             errors.append("BUSINESS_STATUS PASS requires no unresolved pending action")
         if state.get("phase") not in ("REPORTING", "COMPLETED"):
             errors.append("state must be REPORTING or COMPLETED during report validation")

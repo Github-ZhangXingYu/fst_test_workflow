@@ -14,6 +14,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from state import pending_actions, find_program_instance, validate_workflow_id, require_not_halted
+
 
 def now_iso():
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -25,10 +27,9 @@ def require_linux():
 
 
 def safe_program(value):
-    result = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-.")
-    if not result:
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value or ""):
         raise ValueError("invalid program id")
-    return result
+    return value
 
 
 def ensure_inside(path, parent):
@@ -39,12 +40,6 @@ def ensure_inside(path, parent):
     except ValueError:
         raise ValueError("path must stay inside run directory: {}".format(resolved))
     return resolved
-
-
-def validate_workflow_id(workflow_id):
-    if not workflow_id or Path(workflow_id).name != workflow_id:
-        raise ValueError("invalid TEST_WORKFLOW_ID")
-    return workflow_id
 
 
 def validated_run_dir(path, workflow_id):
@@ -69,13 +64,6 @@ def load_run_state(run_dir, workflow_id):
     return run_dir, state
 
 
-def require_not_halted(state, operation):
-    control = state.get("control", {})
-    if control.get("halt_required"):
-        raise ValueError("{} is blocked: {}; set result and enter CLEANING_UP".format(
-            operation, control.get("reason")))
-
-
 def proc_info(pid):
     proc = Path("/proc") / str(pid)
     if not proc.is_dir():
@@ -84,6 +72,8 @@ def proc_info(pid):
         raw_stat = (proc / "stat").read_text(encoding="utf-8", errors="replace")
         after_name = raw_stat[raw_stat.rfind(")") + 2:].split()
         start_ticks = int(after_name[19])
+        if after_name[0] in ("Z", "X"):
+            return {"pid": pid, "alive": False, "start_ticks": start_ticks}
         cmdline = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
         try:
             executable = str((proc / "exe").resolve())
@@ -113,17 +103,19 @@ def command_launch(args):
         if instance.get("ownership") == "started_by_workflow"
     ]
     registered_identities = {(item.get("pid"), item.get("start_ticks")) for item in registered_instances}
-    unregistered_receipts = 0
+    for instance in state.get("programs", {}).get(program, {}).get("instances", []):
+        info = proc_info(instance["pid"])
+        if info.get("alive") and (info.get("start_ticks") is None or info.get("start_ticks") == instance.get("start_ticks")):
+            raise ValueError("program still alive; verify and stop the owned instance before restarting")
     for receipt_path in run_dir.glob("launch.{}.*.json".format(program)):
         try:
             with receipt_path.open("r", encoding="utf-8") as handle:
                 receipt = json.load(handle)
-            if (receipt.get("pid"), receipt.get("start_ticks")) not in registered_identities:
-                unregistered_receipts += 1
-        except (OSError, ValueError, TypeError):
-            # A corrupt durable receipt still represents a consumed launch attempt.
-            unregistered_receipts += 1
-    used_starts = len(registered_instances) + unregistered_receipts
+        except (OSError, ValueError):
+            raise ValueError("resolve invalid launch receipt before restarting: {}".format(receipt_path))
+        if not isinstance(receipt, dict) or (receipt.get("pid"), receipt.get("start_ticks")) not in registered_identities:
+            raise ValueError("recover unregistered launch receipt before restarting")
+    used_starts = len(registered_instances)
     allowed_starts = state.get("attempts", {}).get("service_start", {}).get(program, 0)
     if allowed_starts <= used_starts:
         raise ValueError("state.py increment service_start.{} is required before launch".format(program))
@@ -141,11 +133,12 @@ def command_launch(args):
         fifo.unlink()
     os.mkfifo(str(fifo), 0o600)
 
-    fifo_fd = os.open(str(fifo), os.O_RDWR)
-    console_handle = console.open("ab", buffering=0)
+    fifo_fd = None
+    console_handle = None
     try:
-        try:
-            process = subprocess.Popen(
+        fifo_fd = os.open(str(fifo), os.O_RDWR)
+        console_handle = console.open("ab", buffering=0)
+        process = subprocess.Popen(
                 command,
                 cwd=args.cwd,
                 stdin=fifo_fd,
@@ -154,12 +147,15 @@ def command_launch(args):
                 start_new_session=True,
                 close_fds=True,
             )
-        except Exception:
+    except Exception:
+        if fifo.exists():
             fifo.unlink()
-            raise
+        raise
     finally:
-        os.close(fifo_fd)
-        console_handle.close()
+        if fifo_fd is not None:
+            os.close(fifo_fd)
+        if console_handle is not None:
+            console_handle.close()
 
     info = proc_info(process.pid)
     info.update({
@@ -213,19 +209,28 @@ def command_send(args):
     require_not_halted(state, "program input")
     if state.get("phase") not in ("STARTING", "WAITING_READY", "INTERACTING", "VERIFYING"):
         raise ValueError("program input is not allowed in {}".format(state.get("phase")))
-    fifo = ensure_inside(args.fifo, run_dir)
+    fifo = Path(args.fifo).resolve()
     if args.program not in state.get("programs", {}):
         raise ValueError("program must be registered before input")
-    pending = state.get("current_context", {}).get("pending_action")
+    pending = pending_actions(state).get(args.program)
     if (not pending or pending.get("action_id") != args.action_id
             or pending.get("program") != args.program):
         raise ValueError("FIFO input requires a matching pending_action")
     registered_fifo = any(
-        item.get("kind") == "fifo" and Path(item.get("path", "")).resolve() == fifo
+        item.get("kind") == "fifo" and item.get("owner") == args.program
+        and Path(item.get("path", "")).resolve() == fifo
+        and item.get("cleanup_status") not in ("REMOVED", "FAILED")
         for item in state.get("resources", [])
     )
     if not registered_fifo:
-        raise ValueError("FIFO must be registered as a workflow resource before input")
+        raise ValueError("FIFO must be registered to this program before input")
+    instance = find_program_instance(state, args.program, None)
+    if pending.get("instance_id") and pending["instance_id"] != instance["instance_id"]:
+        raise ValueError("pending action belongs to a different program instance; reconcile before input")
+    info = proc_info(instance["pid"])
+    if (not info.get("alive") or instance.get("start_ticks") is None
+            or info.get("start_ticks") != instance["start_ticks"]):
+        raise ValueError("program exited or PID identity changed; refusing input")
     if not fifo.exists() or not stat.S_ISFIFO(fifo.stat().st_mode):
         raise ValueError("FIFO does not exist: {}".format(fifo))
     payload = args.text.encode(args.encoding)
@@ -241,7 +246,16 @@ def command_send(args):
                 raise
             time.sleep(0.1)
     try:
+        # Verify that the registered process still reads this exact FIFO, not a stale
+        # or replaced path. Interactive reuse requires a controllable stdin channel.
+        stdin_stat = (Path("/proc") / str(instance["pid"]) / "fd" / "0").stat()
+        fifo_stat = os.fstat(descriptor)
+        if (stdin_stat.st_dev, stdin_stat.st_ino) != (fifo_stat.st_dev, fifo_stat.st_ino):
+            raise ValueError("FIFO is not the current program stdin; refusing input")
         written = os.write(descriptor, payload)
+        if written != len(payload):
+            raise ValueError("partial FIFO input: wrote {} of {} bytes; keep action pending, "
+                             "inspect logs and do not resend the whole action".format(written, len(payload)))
     finally:
         os.close(descriptor)
     print(json.dumps({
@@ -260,6 +274,20 @@ def command_inspect(args):
     info = proc_info(args.pid)
     info["test_workflow_id"] = args.workflow_id
     print(json.dumps(info, ensure_ascii=False))
+
+
+def process_group_alive(group_id):
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            raw = (proc / "stat").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        fields = raw[raw.rfind(")") + 2:].split()
+        if int(fields[2]) == group_id and fields[0] not in ("Z", "X"):
+            return True
+    return False
 
 
 def command_stop(args):
@@ -283,6 +311,8 @@ def command_stop(args):
         raise ValueError("registered PID identity is incomplete")
     info = proc_info(pid)
     if not info.get("alive"):
+        if args.process_group and process_group_alive(pid):
+            raise ValueError("leader exited but process group remains; verify remaining identities before cleanup")
         info["test_workflow_id"] = args.workflow_id
         print(json.dumps(info, ensure_ascii=False))
         return
@@ -298,9 +328,12 @@ def command_stop(args):
         os.kill(pid, signal_value)
 
     deadline = time.monotonic() + args.grace
-    while time.monotonic() < deadline and proc_info(pid).get("alive"):
+    still_alive = (lambda: process_group_alive(pid)) if target_kind == "process_group" else (lambda: proc_info(pid).get("alive"))
+    while time.monotonic() < deadline and still_alive():
         time.sleep(0.1)
     result = proc_info(pid)
+    if target_kind == "process_group":
+        result["group_alive"] = process_group_alive(pid)
     result.update({
         "test_workflow_id": args.workflow_id,
         "program": args.program,
@@ -310,7 +343,7 @@ def command_stop(args):
         "requested_at": now_iso(),
     })
     print(json.dumps(result, ensure_ascii=False))
-    if result.get("alive"):
+    if result.get("alive") or result.get("group_alive"):
         return 2
 
 
@@ -320,6 +353,9 @@ def command_remove_fifo(args):
     if state.get("phase") != "CLEANING_UP":
         raise ValueError("FIFO removal requires CLEANING_UP phase")
     fifo = ensure_inside(args.fifo, run_dir)
+    if not any(item["kind"] == "fifo" and Path(item["path"]).resolve() == fifo
+               and item["cleanup_required"] for item in state.get("resources", [])):
+        raise ValueError("FIFO is not registered for cleanup")
     if not fifo.exists():
         print(json.dumps({
             "test_workflow_id": args.workflow_id,
@@ -339,13 +375,15 @@ def command_log_slice(args):
     path = Path(args.path).resolve()
     if not path.is_file():
         raise FileNotFoundError("log not found: {}".format(path))
-    current = path.stat()
-    offset = max(args.offset, 0)
-    rotated = args.inode is not None and args.inode != current.st_ino
-    truncated = current.st_size < offset
-    if rotated or truncated:
-        offset = 0
+    if args.max_bytes <= 0:
+        raise ValueError("max-bytes must be positive")
     with path.open("rb") as handle:
+        current = os.fstat(handle.fileno())
+        offset = max(args.offset, 0)
+        rotated = args.inode is not None and args.inode != current.st_ino
+        truncated = current.st_size < offset
+        if rotated or truncated:
+            offset = 0
         handle.seek(offset)
         data = handle.read(args.max_bytes)
         next_offset = handle.tell()

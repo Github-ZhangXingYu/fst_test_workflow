@@ -80,13 +80,14 @@ class StateProtocolTest(unittest.TestCase):
             "--program", "svc", "--agent-id", "agent-1", "--source-seq", "1",
             "--log-path", "/tmp/svc.log", "--log-inode", "7",
             "--log-offset-start", "0", "--log-offset-end", "90",
-            "--summary", "late slice from before truncation",
+            "--summary", "late slice from before truncation", "--type", "READY",
         )
         state = json.loads(
             (Path(created["run_dir"]) / "state.json").read_text(encoding="utf-8")
         )
         cursor = state["agents"]["agent-1"]["programs"]["svc"]
         self.assertEqual(cursor["last_log_offset"], 10)
+        self.assertEqual(state["programs"]["svc"]["last_event_type"], "PROGRESS")
 
     def test_v2_report_finishes_in_reports_directory(self):
         created = self.run_state(

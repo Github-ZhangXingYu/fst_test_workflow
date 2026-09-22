@@ -89,7 +89,7 @@ new → DISCOVERING → PLANNING → STARTING
 
 跨程序动作必须使用同一ACTION_ID同时布置发起动作和上下游观察检查点。发生问题时联合相关日志窗口和RPC代码，找出最后成功与首个缺失检查点；根因结论使用 `CONFIRMED / LIKELY / UNDETERMINED`。
 
-所有通过 `process_io.py send` 发送的FIFO输入都要先登记 `pending_action`，确认日志结果后再标记完成。PTY/tmux等其他输入至少对不可安全重复的动作采用同一规则。恢复时如果动作仍为pending，必须先根据日志判断是否已执行，禁止直接重发。
+所有通过 `process_io.py send` 发送的FIFO输入都要先登记按程序保存的 `pending_actions`，确认日志结果后再按程序标记完成。同一程序一次一个未完成动作，不同程序可交错操作。PTY/tmux等其他输入至少对不可安全重复的动作采用同一规则。部分写入或恢复遇到pending时先根据日志判断是否已执行，禁止整条盲目重发。
 
 ## 交互与日志
 
@@ -101,6 +101,8 @@ new → DISCOVERING → PLANNING → STARTING
 
 ## 代码分析与测试资产
 
+模块可通过可选 `test_assets` 引用项目 `.claude/skills` 或负责人提供的已有测试资产，具体规则见 `.workflow/modules/README.md`。init只读调研并随模块事实确认，运行时按用途和程序归属加载；复杂步骤留在原skill和TESTING.md，不要求改造成统一框架。Skill不能绕过程序控制、动作登记、清理或业务代码修改边界，报告记录实际复用来源。
+
 运行前分析用户需求、当前代码改动、相关 RPC/协议和已有测试，确定受影响的业务场景。现有测试程序或测试用例不适合时，主控一次性说明原因、文件、范围和重测方式，获得用户确认后才能调整。
 
 测试工作流不得修改业务模块代码。有效执行后出现的业务失败直接记为 `FAIL` 并写入报告，不在测试流程中修复业务缺陷。
@@ -110,7 +112,7 @@ new → DISCOVERING → PLANNING → STARTING
 1. 每次正式运行都重新检查现场进程、二进制、配置和日志。
 2. 已有且可信的程序可标记为 `reused`；交互式程序只有仍存在可控制输入通道时才能复用，否则本次重新启动。需要停止或重启既有程序时先确认。
 3. 新启动程序标记为 `started_by_workflow`，记录 PID、命令和 Linux 启动标识。
-4. 启动或复用后立即 `register-program`；创建子Agent后立即按程序 `register-agent`。
+4. 先创建子Agent并只读初始化；启动或复用后立即 `register-program`，再按程序 `register-agent` 并登记资源。恢复用 `recover-launch` 补齐已有回执，不新启动程序。
 5. 清理前重新验证 PID 身份，只停止 `started_by_workflow`，并逐项登记清理结果。
 6. 禁止按模糊进程名批量 `pkill` 或 `killall`，禁止停止 `reused` 程序。
 7. 正常、失败、超时和中断恢复路径都必须进入统一清理与报告协议。
@@ -126,7 +128,7 @@ new → DISCOVERING → PLANNING → STARTING
 - 每次操作前用 `state.py increment` 计数；返回 `allowed:false` 后不得执行该操作；
 - 达到上限后设置现有结果，进入清理并报告证据。
 
-模块可以覆盖时间限制，但不能取消全局硬超时和进程安全规则。
+模块可以覆盖时间限制，但不能取消总运行时限和进程安全规则。超时由观察循环检查，恢复不重新计时；没有独立watchdog，不保证模型或工具阻塞期间实时停止。
 
 ## 报告
 

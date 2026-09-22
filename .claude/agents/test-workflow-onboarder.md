@@ -27,9 +27,11 @@ model: inherit
 9. 名字服务如被当前模块依赖，使用真实名称 `s_xds`；
 10. 未知事实不得猜测。
 
+调研时遵守 `.workflow/modules/README.md` 的资产接入规则，读取负责人提供的测试 skill 和项目 `.claude/skills` 中相关候选；只读原文及必要引用，不调用 Skill 或执行资产。把已选引用写入 `module.json.test_assets`，用途、执行角色、依赖、判据和启动/停止等适配说明写入 `TESTING.md`。没有额外资产的模块沿用原流程，不能为填满模板而新增 skill。
+
 `/test-workflow-init` 传入的可选备注写入 `TESTING.md` 的“特殊测试备注”，只作为提醒，不自动视为已确认事实。
 
-初次或尚未人工确认时状态必须为 `DRAFT`。
+新接入或更改命令、依赖、输入方式、业务判据时写为 `DRAFT`；仅补充备注或说明且不影响已验收行为时保留原状态和验收时间。
 
 ## 返回给main
 
@@ -47,6 +49,9 @@ NON_BLOCKING_TODOS
 
 MISSING_BINARIES
 - <产物、所需target>
+
+REUSABLE_ASSETS
+- <路径、用途、执行角色、可直接复用/需适配、缺失依赖；没有则填无>
 
 BUILD_PROPOSAL
 - WORKDIR: <目录>

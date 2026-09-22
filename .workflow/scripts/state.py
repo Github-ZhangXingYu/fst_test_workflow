@@ -29,10 +29,10 @@ PHASES = {
 ALLOWED_TRANSITIONS = {
     "CREATED": {"DISCOVERING", "CLEANING_UP"},
     "DISCOVERING": {"PLANNING", "CLEANING_UP"},
-    "PLANNING": {"STARTING", "WAITING_USER", "CLEANING_UP"},
-    "STARTING": {"WAITING_READY", "INTERACTING", "WAITING_USER", "CLEANING_UP"},
-    "WAITING_READY": {"STARTING", "INTERACTING", "VERIFYING", "WAITING_USER", "CLEANING_UP"},
-    "INTERACTING": {"WAITING_READY", "VERIFYING", "WAITING_USER", "CLEANING_UP"},
+    "PLANNING": {"STARTING", "ANALYZING", "WAITING_USER", "CLEANING_UP"},
+    "STARTING": {"WAITING_READY", "INTERACTING", "ANALYZING", "WAITING_USER", "CLEANING_UP"},
+    "WAITING_READY": {"STARTING", "INTERACTING", "VERIFYING", "ANALYZING", "WAITING_USER", "CLEANING_UP"},
+    "INTERACTING": {"WAITING_READY", "VERIFYING", "ANALYZING", "WAITING_USER", "CLEANING_UP"},
     "VERIFYING": {"INTERACTING", "ANALYZING", "WAITING_USER", "CLEANING_UP"},
     "ANALYZING": {"STARTING", "INTERACTING", "VERIFYING", "WAITING_USER", "CLEANING_UP"},
     "WAITING_USER": {"CLEANING_UP"},
@@ -66,9 +66,14 @@ def validate_scope(value):
     return value
 
 
-def safe_run_dir(state_root, workflow_id):
-    if not workflow_id or Path(workflow_id).name != workflow_id:
+def validate_workflow_id(workflow_id):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+_\d{8}_\d{6}(?:_\d{2,})?", workflow_id or ""):
         raise ValueError("invalid TEST_WORKFLOW_ID")
+    return workflow_id
+
+
+def safe_run_dir(state_root, workflow_id):
+    validate_workflow_id(workflow_id)
     return Path(state_root).resolve() / workflow_id
 
 
@@ -94,7 +99,25 @@ def load_state(state_root, workflow_id):
         raise ValueError("unsupported state schema; expected version 2")
     if state.get("test_workflow_id") != workflow_id:
         raise ValueError("state TEST_WORKFLOW_ID mismatch")
+    context = state["current_context"]
+    context["pending_actions"] = pending_actions(state)
+    context.pop("pending_action", None)
     return run_dir, state
+
+
+def pending_actions(state):
+    """Read both current per-program actions and older V2 single-action states."""
+    context = state.get("current_context", {})
+    actions = dict(context.get("pending_actions", {}))
+    legacy = context.get("pending_action")
+    if legacy:
+        legacy = dict(legacy)
+        legacy.setdefault("scenario", context.get("scenario"))
+        legacy.setdefault("step", context.get("step"))
+        if legacy["program"] in actions and actions[legacy["program"]] != legacy:
+            raise ValueError("conflicting legacy and per-program pending actions")
+        actions[legacy["program"]] = legacy
+    return actions
 
 
 def save_state(run_dir, state):
@@ -184,7 +207,7 @@ def command_new(args):
         "current_context": {
             "scenario": None,
             "step": None,
-            "pending_action": None,
+            "pending_actions": {},
             "last_completed_action": None,
         },
         "resume_context": {
@@ -297,15 +320,18 @@ def command_set_context(args):
     context["scenario"] = args.scenario
     context["step"] = args.step
     if args.pending_action is not None:
-        if context.get("pending_action"):
-            raise ValueError("complete or reconcile the existing pending action first")
         if not args.program:
             raise ValueError("--program is required with --pending-action")
         if args.program not in state["programs"]:
             raise ValueError("pending action program must be registered first")
-        context["pending_action"] = {
+        if args.program in context["pending_actions"]:
+            raise ValueError("complete or reconcile this program's pending action first")
+        context["pending_actions"][args.program] = {
             "action_id": args.pending_action,
             "program": args.program,
+            "scenario": args.scenario,
+            "step": args.step,
+            "instance_id": state["programs"][args.program]["current_instance_id"],
             "set_at": now_iso(),
         }
     event = append_event(run_dir, state, {
@@ -324,9 +350,13 @@ def command_complete_action(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
     if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
         raise ValueError("cannot complete actions in {}".format(state["phase"]))
-    pending = state["current_context"].get("pending_action")
-    if not pending or pending.get("action_id") != args.action_id:
-        raise ValueError("action does not match current pending_action")
+    actions = state["current_context"]["pending_actions"]
+    matches = [item for program, item in actions.items()
+               if item.get("action_id") == args.action_id
+               and (not args.program or program == args.program)]
+    if len(matches) != 1:
+        raise ValueError("action must match one pending action; use --program to disambiguate")
+    pending = matches[0]
     completed = {
         "action_id": args.action_id,
         "program": pending.get("program"),
@@ -334,12 +364,13 @@ def command_complete_action(args):
         "summary": args.summary,
     }
     state["current_context"]["last_completed_action"] = completed
-    state["current_context"]["pending_action"] = None
+    del actions[pending["program"]]
     event = append_event(run_dir, state, {
         "type": "ACTION_COMPLETED",
         "action_id": args.action_id,
-        "scenario": state["current_context"].get("scenario"),
-        "step": state["current_context"].get("step"),
+        "program": pending["program"],
+        "scenario": pending.get("scenario"),
+        "step": pending.get("step"),
         "observed_at": completed["completed_at"],
         "summary": args.summary,
     })
@@ -351,45 +382,58 @@ def command_register_program(args):
     require_not_halted(state, "register-program")
     if state["phase"] != "STARTING":
         raise ValueError("programs must be registered in STARTING phase")
-    program = state["programs"].setdefault(args.program, {
+    instance = register_instance(state, args.program, args.pid, args.start_ticks,
+                                 args.ownership, args.command, args.instance_id, args.log_path)
+    event = append_event(run_dir, state, {
+        "type": "PROGRAM_REGISTERED", "program": args.program, "instance_id": instance["instance_id"],
+        "pid": args.pid, "ownership": args.ownership, "observed_at": now_iso(), "summary": args.command,
+    })
+    print(json.dumps({"program": args.program, "instance": instance, "event": event}, ensure_ascii=False))
+
+
+def register_instance(state, program_id, pid, start_ticks, ownership, command, instance_id=None, log_paths=None):
+    if pid <= 0 or start_ticks < 0:
+        raise ValueError("invalid process identity")
+    program = state["programs"].setdefault(program_id, {
         "instances": [],
         "current_instance_id": None,
         "controller_agent_ids": [],
         "last_event_type": None,
         "last_event_at": None,
     })
-    instance_id = args.instance_id or "{}#{}".format(args.program, len(program["instances"]) + 1)
+    existing = next((item for item in program["instances"]
+                     if (item["pid"], item["start_ticks"]) == (pid, start_ticks)), None)
+    if existing:
+        if existing["ownership"] != ownership:
+            raise ValueError("process identity already registered with different ownership")
+        return existing
+    instance_id = instance_id or "{}#{}".format(program_id, len(program["instances"]) + 1)
     if any(item["instance_id"] == instance_id for item in program["instances"]):
         raise ValueError("duplicate program instance_id")
     instance = {
         "instance_id": instance_id,
-        "pid": args.pid,
-        "ownership": args.ownership,
-        "command": args.command,
-        "start_ticks": args.start_ticks,
+        "pid": pid,
+        "ownership": ownership,
+        "command": command,
+        "start_ticks": start_ticks,
         "registered_at": now_iso(),
-        "log_paths": args.log_path or [],
-        "cleanup_status": "PRESERVED" if args.ownership == "reused" else "PENDING",
+        "log_paths": log_paths or [],
+        "cleanup_status": "PRESERVED" if ownership == "reused" else "PENDING",
         "cleanup_message": None,
     }
+    current = next((item for item in program["instances"]
+                    if item["instance_id"] == program["current_instance_id"]), None)
     program["instances"].append(instance)
-    program["current_instance_id"] = instance_id
-    event = append_event(run_dir, state, {
-        "type": "PROGRAM_REGISTERED",
-        "program": args.program,
-        "instance_id": instance_id,
-        "pid": args.pid,
-        "ownership": args.ownership,
-        "observed_at": now_iso(),
-        "summary": args.command,
-    })
-    print(json.dumps({"program": args.program, "instance": instance, "event": event}, ensure_ascii=False))
+    if current is None or start_ticks >= current["start_ticks"]:
+        program["current_instance_id"] = instance_id
+    return instance
 
 
 def command_register_agent(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
-    require_not_halted(state, "register-agent")
-    if state["phase"] not in ("STARTING", "WAITING_READY", "INTERACTING", "VERIFYING", "ANALYZING"):
+    if state["phase"] != "CLEANING_UP":
+        require_not_halted(state, "register-agent")
+    if state["phase"] not in ("STARTING", "WAITING_READY", "INTERACTING", "VERIFYING", "ANALYZING", "CLEANING_UP"):
         raise ValueError("agents can only be registered during active execution phases")
     if args.program not in state["programs"]:
         raise ValueError("register-program is required before register-agent")
@@ -425,9 +469,16 @@ def command_resource(args):
     require_not_halted(state, "resource registration")
     if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
         raise ValueError("cannot register resources in {}".format(state["phase"]))
+    args.path = str(Path(args.path).resolve())
+    if (args.kind == "fifo" and args.owner in state["programs"]
+            and find_program_instance(state, args.owner, None)["ownership"] == "reused"
+            and args.cleanup_required == "true"):
+        raise ValueError("reused input channels must be retained, not cleaned up")
     existing = next((item for item in state["resources"]
-                     if item.get("kind") == args.kind and item.get("path") == args.path), None)
+                     if item.get("kind") == args.kind and Path(item["path"]).resolve() == Path(args.path)), None)
     if existing:
+        if existing.get("owner") != args.owner or existing["cleanup_required"] != (args.cleanup_required == "true"):
+            raise ValueError("resource ownership or cleanup policy conflicts with existing registration")
         print(json.dumps(existing, ensure_ascii=False))
         return
     cleanup_required = args.cleanup_required == "true"
@@ -485,8 +536,9 @@ def command_event(args):
     if args.program:
         if args.program not in state["programs"]:
             raise ValueError("register-program is required before program events")
-        state["programs"][args.program]["last_event_type"] = args.type
-        state["programs"][args.program]["last_event_at"] = observed_at
+        if source_order != "late":
+            state["programs"][args.program]["last_event_type"] = args.type
+            state["programs"][args.program]["last_event_at"] = observed_at
     event = append_event(run_dir, state, {
         "type": args.type,
         "program": args.program,
@@ -569,7 +621,7 @@ def command_set_result(args):
         raise ValueError("overall PASS requires BUSINESS_STATUS PASS")
     if args.status == "FAIL" and args.business_status != "FAIL":
         raise ValueError("overall FAIL requires BUSINESS_STATUS FAIL")
-    if args.business_status == "PASS" and state["current_context"].get("pending_action"):
+    if args.business_status == "PASS" and pending_actions(state):
         raise ValueError("BUSINESS_STATUS PASS requires the pending action to be reconciled")
     state["result_candidate"] = args.status
     state["business_status"] = args.business_status
@@ -616,7 +668,8 @@ def command_mark_cleanup(args):
         failure = args.status == "FAILED"
         kind = "program"
     else:
-        resource = next((item for item in state["resources"] if item["path"] == args.resource_path), None)
+        resource = next((item for item in state["resources"]
+                         if Path(item["path"]).resolve() == Path(args.resource_path).resolve()), None)
         if not resource:
             raise ValueError("unknown resource path")
         if args.status not in RESOURCE_CLEANUP_TERMINAL:
@@ -628,8 +681,9 @@ def command_mark_cleanup(args):
         item = args.resource_path
         failure = args.status == "FAILED"
         kind = "resource"
+    state["cleanup"]["status"] = "IN_PROGRESS"
+    state["cleanup"]["completed_at"] = None
     if failure:
-        state["cleanup"]["status"] = "PARTIAL"
         state["cleanup"]["failures"].append({"kind": kind, "item": item, "message": args.message})
         set_cleanup_failure_result(state)
     event = append_event(run_dir, state, {
@@ -647,8 +701,12 @@ def command_complete_cleanup(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
     if state["phase"] != "CLEANING_UP":
         raise ValueError("cleanup can only complete in CLEANING_UP")
+    receipts = incomplete_launch_receipts(run_dir, state)
+    if any(not item.get("invalid") for item in receipts):
+        raise ValueError("recover launch receipts and their resources before completing cleanup")
     pending = []
-    failures = list(state["cleanup"].get("failures", []))
+    failures = [{"kind": "launch_receipt", "item": item["receipt_path"],
+                 "message": "unresolved process/resource identity: " + item["error"]} for item in receipts]
     for program_id, program in state["programs"].items():
         for instance in program["instances"]:
             status = instance["cleanup_status"]
@@ -750,10 +808,86 @@ def command_finish(args):
                       "business_status": state["business_status"], "event": event}, ensure_ascii=False))
 
 
+def read_launch_receipt(run_dir, path, workflow_id):
+    path = Path(path).resolve()
+    if path.parent != run_dir.resolve() or not path.match("launch.*.json"):
+        raise ValueError("receipt must be a launch.*.json inside this run directory")
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(receipt, dict) or receipt.get("test_workflow_id") != workflow_id
+            or not isinstance(receipt.get("program"), str) or not receipt["program"]
+            or not receipt.get("command")
+            or not isinstance(receipt.get("pid"), int) or receipt["pid"] <= 0
+            or not isinstance(receipt.get("start_ticks"), int) or receipt["start_ticks"] < 0):
+        raise ValueError("launch receipt has incomplete or mismatched process identity")
+    fifo = Path(receipt["fifo"]).resolve()
+    fifo.relative_to(run_dir.resolve())
+    receipt["fifo"] = str(fifo)
+    receipt["receipt_path"] = str(path)
+    return receipt
+
+
+def incomplete_launch_receipts(run_dir, state):
+    """Also find resources lost after register-program but before resource registration."""
+    registered = {(program_id, item["pid"], item.get("start_ticks"))
+                  for program_id, program in state["programs"].items()
+                  for item in program["instances"] if item["ownership"] == "started_by_workflow"}
+    resources = {(item["kind"], str(Path(item["path"]).resolve()), item.get("owner"), item["cleanup_required"])
+                 for item in state["resources"]}
+    missing = []
+    for path in sorted(run_dir.glob("launch.*.json")):
+        try:
+            receipt = read_launch_receipt(run_dir, path, state["test_workflow_id"])
+            identity = (receipt["program"], receipt["pid"], receipt["start_ticks"])
+            instances = state["programs"].get(receipt["program"], {}).get("instances", [])
+            if any((item["pid"], item["start_ticks"]) == identity[1:] and item["ownership"] != "started_by_workflow"
+                   for item in instances):
+                raise ValueError("receipt conflicts with registered process ownership")
+            if any(kind == "fifo" and resource_path == receipt["fifo"] and (owner != receipt["program"] or not cleanup)
+                   for kind, resource_path, owner, cleanup in resources):
+                raise ValueError("receipt conflicts with registered resource ownership or cleanup policy")
+            if (identity not in registered
+                    or ("fifo", receipt["fifo"], receipt["program"], True) not in resources):
+                missing.append(receipt)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            missing.append({"receipt_path": str(path), "invalid": True, "error": str(error)})
+    return missing
+
+
+def command_recover_launch(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] not in ("STARTING", "CLEANING_UP"):
+        raise ValueError("launch recovery requires STARTING or CLEANING_UP")
+    receipt = read_launch_receipt(run_dir, args.receipt, args.workflow_id)
+    program_id = receipt["program"]
+    instance = register_instance(state, program_id, receipt["pid"], receipt["start_ticks"],
+                                 "started_by_workflow", receipt["command"],
+                                 log_paths=[receipt["console_log"]] if receipt.get("console_log") else [])
+    existing = next((item for item in state["resources"] if item["kind"] == "fifo"
+                     and str(Path(item["path"]).resolve()) == receipt["fifo"]), None)
+    if existing:
+        if existing.get("owner") != program_id or not existing["cleanup_required"]:
+            raise ValueError("receipt conflicts with registered resource ownership or cleanup policy")
+    else:
+        state["resources"].append({
+            "kind": "fifo", "path": receipt["fifo"], "owner": program_id,
+            "created_at": now_iso(), "cleanup_required": True,
+            "cleanup_status": "PENDING", "cleanup_message": None,
+        })
+    if state["phase"] == "CLEANING_UP" and (instance["cleanup_status"] == "PENDING"
+            or any(item["cleanup_status"] == "PENDING" for item in state["resources"])):
+        state["cleanup"].update(status="IN_PROGRESS", completed_at=None)
+    event = append_event(run_dir, state, {
+        "type": "LAUNCH_RECOVERED", "program": program_id,
+        "instance_id": instance["instance_id"], "receipt_path": receipt["receipt_path"],
+        "summary": "recovered registration only; process identity must be inspected before operation",
+    })
+    print(json.dumps(event, ensure_ascii=False))
+
+
 def command_resume_plan(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
     phase = state["phase"]
-    pending_action = state["current_context"].get("pending_action")
+    pending_action = pending_actions(state)
     if phase == "COMPLETED":
         next_action = "none_completed"
     elif phase == "CLEANING_UP":
@@ -777,22 +911,7 @@ def command_resume_plan(args):
     for agent_id, agent in state["agents"].items():
         for program_id, cursor in agent["programs"].items():
             agents.append({"agent_id": agent_id, "program": program_id, "cursor": cursor})
-    registered_launches = {
-        (program_id, instance["pid"], instance.get("start_ticks"))
-        for program_id, program in state["programs"].items()
-        for instance in program["instances"]
-    }
-    unregistered_launches = []
-    for receipt_path in run_dir.glob("launch.*.json"):
-        try:
-            with receipt_path.open("r", encoding="utf-8") as handle:
-                receipt = json.load(handle)
-            receipt_identity = (receipt.get("program"), receipt.get("pid"), receipt.get("start_ticks"))
-            if receipt_identity not in registered_launches:
-                receipt["receipt_path"] = str(receipt_path)
-                unregistered_launches.append(receipt)
-        except (OSError, ValueError, TypeError):
-            unregistered_launches.append({"receipt_path": str(receipt_path), "invalid": True})
+    unregistered_launches = incomplete_launch_receipts(run_dir, state)
     result = {
         "test_workflow_id": args.workflow_id,
         "phase": phase,
@@ -843,6 +962,7 @@ def build_parser():
     complete_action = sub.add_parser("complete-action")
     complete_action.add_argument("--id", dest="workflow_id", required=True)
     complete_action.add_argument("--action-id", required=True)
+    complete_action.add_argument("--program")
     complete_action.add_argument("--summary", required=True)
     complete_action.set_defaults(func=command_complete_action)
 
@@ -856,6 +976,11 @@ def build_parser():
     program.add_argument("--start-ticks", type=int, required=True)
     program.add_argument("--log-path", action="append")
     program.set_defaults(func=command_register_program)
+
+    recover = sub.add_parser("recover-launch")
+    recover.add_argument("--id", dest="workflow_id", required=True)
+    recover.add_argument("--receipt", required=True)
+    recover.set_defaults(func=command_recover_launch)
 
     agent = sub.add_parser("register-agent")
     agent.add_argument("--id", dest="workflow_id", required=True)

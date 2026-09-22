@@ -59,7 +59,7 @@ python3 .workflow/scripts/state.py transition --id <ID> --phase STARTING
 2. 主控先增加该程序启动计数；
 3. 子Agent调用 `process_io.py launch` 并返回持久化launch receipt；
 4. 主控立即 `register-program`，再用刚才的Agent ID执行 `register-agent`；
-5. 主控登记FIFO等临时资源，后续程序操作仍交给同一子Agent。
+5. 主控登记FIFO等临时资源，日志路径保留在启动回执和程序登记中，无需作为清理资源重复登记。
 
 复用程序时也先创建子Agent，由它用 `process_io.py inspect` 核对PID身份、日志和可控输入通道；然后由主控按 `register-program → register-agent` 登记。
 
@@ -91,7 +91,13 @@ python3 .workflow/scripts/state.py register-program \
   --ownership <started_by_workflow|reused> --command '<exact command>'
 ```
 
-`process_io.py launch` 会先在本次state目录写入 `launch.<program>.<pid>.json` 回执。主控Agent必须立即根据回执执行 `register-program`；如果主控在两步之间中断，`resume-plan` 会把它列入 `unregistered_launch_receipts`，恢复时先核对并补登记。
+`process_io.py launch` 启动后、返回前在本次state目录写入 `launch.<program>.<pid>.json` 回执。主控立即登记程序及FIFO；登记前中断时，`resume-plan` 会在 `unregistered_launch_receipts` 中列出缺项。恢复时让控制器核对现场，主控调用：
+
+```text
+python3 .workflow/scripts/state.py recover-launch --id <ID> --receipt <launch-receipt-path>
+```
+
+此命令仅在 `STARTING / CLEANING_UP` 补登记程序及FIFO，不操作进程，重复调用不会重置清理结果。后续操作仍须核对PID身份。回执损坏时不猜测PID，`complete-cleanup` 将其记为清理失败，以总体 `ERROR` 生成报告；有效但未登记的回执必须先补录。
 
 程序登记后，使用工具实际返回的 `agent_id` 登记。只有模块控制卡明确允许时，一个Agent才能管理多个无交互的简单基础服务；每个程序仍要单独登记：
 
@@ -107,11 +113,11 @@ FIFO 等需要删除的资源必须登记：
 
 ```text
 python3 .workflow/scripts/state.py resource \
-  --id <ID> --kind fifo --path <absolute-or-run-relative-path> \
+  --id <ID> --kind fifo --path <absolute-path> \
   --owner <program-id> --cleanup-required true
 ```
 
-控制台补充日志等需要保留的产物可以登记为 `--cleanup-required false`。
+复用的既有FIFO使用 `--cleanup-required false` 登记并保留，允许位于本次运行目录外；发送前仍检查所属进程及其实际stdin。资源路径使用绝对路径。
 
 ## 4. 场景动作与事件
 
@@ -138,10 +144,12 @@ python3 .workflow/scripts/process_io.py send \
 
 ```text
 python3 .workflow/scripts/state.py complete-action \
-  --id <ID> --action-id <unique-action-id> --summary '<result>'
+  --id <ID> --program <program-id> --action-id <unique-action-id> --summary '<result>'
 ```
 
-使用FIFO时，子Agent调用的 `process_io.py send` 必须同时传入同一 `--program` 和 `--action-id`。`pending_action` 会绑定程序，脚本会核对程序、FIFO资源和动作，不匹配时拒绝输入。
+使用FIFO时，子Agent调用的 `process_io.py send` 必须同时传入同一 `--program` 和 `--action-id`。`current_context.pending_actions` 按程序保存动作、场景、步骤和实例；同一程序一次一个未完成输入，不同程序可交错执行。跨程序可共享ACTION_ID，`complete-action` 用 `--program` 精确结束其中一个动作，不覆盖其他程序的等待。输入已发送不能直接当作业务完成。
+
+脚本会核对FIFO资源归属、动作、当前PID启动标识及实际stdin通道；部分发送报错且动作保持pending，必须先查日志，不能整条重发。旧V2状态中的单个 `pending_action` 会在读取时兼容转换；更新时同步部署全部脚本，不混用新旧脚本。
 
 跨程序动作使用联合检查点：主控先向相关上下游子Agent分派同一 `action_id` 的 `OBSERVE_CHECKPOINT`，等待必需观察者返回 `SUMMARY: OBSERVER_ARMED`，再通知发起程序子Agent执行动作。子Agent各自读取所属程序日志，主控根据时间、每程序序号和日志偏移重建RPC因果链。
 
@@ -173,7 +181,9 @@ python3 .workflow/scripts/state.py event \
 - `environment_retry`：仅在 `ANALYZING` 中、执行环境恢复重试前增加；
 - `test_asset_adjustment`：用户确认后、修改测试资产前在 `ANALYZING` 中增加。
 
-每次操作的结果使用事件记录，不在操作完成后再次增加计数。任何计数返回 `allowed:false` 后都不得继续该类操作；如果存在 `pending_action`，只允许先从日志确认它是否已经生效，不得重发。随后必须根据现有证据设置 `TIMEOUT/ERROR/BLOCKED` 等结果并进入清理。
+每次操作的结果使用事件记录，不在操作完成后再次增加计数。任何计数返回 `allowed:false` 后都不得继续该类操作；如果存在 `pending_actions`，只允许按程序先从日志确认它们是否已经生效，不得重发。随后必须根据现有证据设置 `TIMEOUT/ERROR/BLOCKED` 等结果并进入清理。
+
+时间限制由观察循环按实际时间检查，恢复时根据state和动作时间计算已耗时间，不重新计时。总运行时限到达后停止新业务动作并进入清理；没有独立watchdog，模型/工具阻塞期间不能保证实时停止。AI控制链路异常不直接判业务失败。业务步骤和检查点继续由模块自然语言资料及skill描述，不强制固定轮询次数或正则。
 
 ## 6. 结果与清理
 
@@ -206,6 +216,8 @@ python3 .workflow/scripts/process_io.py remove-fifo \
 ```
 
 子Agent返回命令结果后，主控再执行下面的 `mark-cleanup`，不得提前标记成功。原Agent已明确失效时，优先创建继承身份和游标的恢复Agent执行清理；只有Agent能力完全不可用的应急情况，主控才能按登记PID身份直接清理，并在报告记录 `CONTROL_TAKEOVER`。
+
+使用 `--process-group` 时，组长退出但仍有成员存活不能标记成功；身份无法确认时记录清理失败，不按进程名扩大停止范围。
 
 示例：
 
@@ -251,16 +263,18 @@ python3 .workflow/scripts/state.py resume-plan --id <ID>
 
 然后严格按以下顺序恢复：
 
-1. 处理 `unregistered_launch_receipts`，恢复原程序子Agent或创建只读恢复Agent，由它核对进程，主控补做 `register-program`；
+1. 处理 `unregistered_launch_receipts`，恢复原程序子Agent或创建只读恢复Agent，由它核对进程，主控在STARTING或CLEANING_UP调用 `recover-launch` 补齐进程和资源；其他phase不倒退，存在遗漏时先确定结果进入清理再补录；
 2. 根据 `processes_to_verify` 让对应程序子Agent重新核对每个PID、命令、启动标识和存活状态；
 3. 根据 `agents_to_resume` 使用 `(agent_id, program_id)` 恢复子Agent及日志游标；旧Agent仍为running/busy时只继续等待；不支持按ID恢复且旧Agent已确认失效时，才创建新Agent并传入同一游标；
-4. 如果存在 `pending_action`，由对应程序子Agent先读取动作之后的日志判断它是否已经生效，禁止直接重复发送；
+4. 如果存在 `pending_actions`，逐程序读取动作之后的日志判断是否已经生效，禁止直接重复发送；
 5. 根据 `next_action` 继续当前phase；处于清理或报告阶段时只继续清理或报告，不返回业务执行；
 6. 恢复判断和任何状态修正都写入事件。
 
 `state.json + events.jsonl` 是恢复依据，子 Agent对话历史只是辅助信息。
 
 ## 9. `--cleanup` 规则
+
+先调用 `resume-plan` 检查启动回执及遗漏资源，按第3节补录后逐项清理；即使触发重试上限也允许补录及登记清理替代Agent。有效但未补齐的回执阻止完成；损坏或归属冲突的回执记为清理失败，保留待人工处理的证据并生成ERROR报告，不能报告清理成功。
 
 - `COMPLETED`：不执行任何停止操作；
 - 尚无候选结果：先设置 `ERROR + UNKNOWN`；

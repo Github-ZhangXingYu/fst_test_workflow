@@ -3,6 +3,7 @@
   "module": "<module>",
   "status": "DRAFT",
   "last_verified_at": null,
+  "test_assets": [],
   "paths": {
     "business_source": "service/<module>",
     "test_source": "TODO",
