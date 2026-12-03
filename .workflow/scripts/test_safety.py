@@ -183,11 +183,26 @@ class WorkflowSafetyTest(unittest.TestCase):
             self.assertEqual(original, self.read())
         self.assertTrue(self.call("resume-plan")["unregistered_launch_receipts"][0]["invalid"])
 
-    def prepare_send(self):
+    def plan_case(self, content):
+        module = self.root / "module.json"
+        module.write_text(json.dumps({
+            "module": "demo",
+            "programs": [{"id": name, "input_mode": "fifo"} for name in ("a", "b")],
+        }), encoding="utf-8")
+        case = self.root / "example.case"
+        case.write_text(content, encoding="utf-8")
+        return self.call("plan-cases", "--module-config", str(module), str(case))
+
+    def prepare_send(self, planned=False):
         fifo = self.root / "reused.stdin.fifo"
         fifo.touch()
         self.call("resource", "--kind", "fifo", "--path", str(fifo), "--owner", "a", "--cleanup-required", "false")
-        self.action("a")
+        if planned:
+            self.plan_case("# 菜单\nCASE menu\nSEND S01 a | hello\nEXPECT S02 b AFTER S01 | accepted\n")
+            self.call("set-context", "--scenario", "menu", "--step", "S01",
+                      "--program", "a", "--pending-action", "shared")
+        else:
+            self.action("a")
         args = process_io.build_parser().parse_args([
             "send", "--id", self.workflow_id, "--run-dir", str(self.run_dir),
             "--program", "a", "--fifo", str(fifo), "--action-id", "shared", "--text", "hello",
@@ -252,6 +267,65 @@ class WorkflowSafetyTest(unittest.TestCase):
     def test_fifo_complete_write_returns_receipt(self):
         args = self.prepare_send()
         self.assertEqual(self.mocked_send(args)["bytes_written"], 6)
+
+    def test_case_checks_alias_order_and_literal_input(self):
+        for content, message in (
+            ("SEND S01 missing | hello\n", "unknown or noninteractive program"),
+            ("EXPECT S01 b AFTER S02 | ready\n", "earlier SEND"),
+            ("SEND S01 a | hello\nEXPECT S01 a | ready\n", "duplicate step"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                self.plan_case("CASE menu\n" + content)
+        plan = self.plan_case("CASE menu\nSEND S01 a |  hello | # literal  \n")
+        self.assertEqual(plan["menu"]["steps"][0]["input"], " hello | # literal  ")
+        with self.assertRaisesRegex(ValueError, "planned SEND target"):
+            self.call("set-context", "--scenario", "menu", "--step", "S01",
+                      "--program", "b", "--pending-action", "shared")
+
+    def test_planned_receipt_and_check_gate_business_pass(self):
+        args = self.prepare_send(planned=True)
+        with self.assertRaisesRegex(ValueError, "case menu is at step S01"):
+            self.call("record-check", "--case", "menu", "--step", "S02",
+                      "--status", "PASS", "--evidence", "service.log:1")
+        args.text = "changed"
+        with self.assertRaisesRegex(ValueError, "planned SEND verbatim"):
+            self.mocked_send(args)
+        args.text = "hello"
+        self.assertEqual(self.mocked_send(args)["status"], "SENT")
+        with self.assertRaisesRegex(ValueError, "SENT"):
+            self.mocked_send(args)
+        self.call("complete-action", "--program", "a", "--action-id", "shared", "--summary", "accepted")
+        with self.assertRaisesRegex(ValueError, "S02 requires PASS"):
+            self.call("set-result", "--status", "PASS", "--business-status", "PASS", "--summary", "done")
+        self.call("record-check", "--case", "menu", "--step", "S02",
+                  "--status", "PASS", "--evidence", "service.log:1: accepted")
+        self.call("set-result", "--status", "PASS", "--business-status", "PASS", "--summary", "done")
+
+    def test_partial_case_write_is_reconciled_from_evidence_before_progress(self):
+        args = self.prepare_send(planned=True)
+        with self.assertRaisesRegex(ValueError, "partial FIFO input"):
+            self.mocked_send(args, written=2)
+        self.assertEqual(self.call("case-progress")["menu"]["steps"][0]["result"]["status"], "PARTIAL")
+        with self.assertRaisesRegex(ValueError, "PARTIAL"):
+            self.mocked_send(args)
+        self.call("reconcile-send", "--case", "menu", "--step", "S01",
+                  "--evidence", "service.log:12: menu opened")
+        result = self.call("case-progress")["menu"]["steps"][0]["result"]
+        self.assertEqual((result["status"], result["original_status"]), ("SENT", "PARTIAL"))
+
+    def test_repair_limit_leaves_independent_work_available(self):
+        for counter in ("environment_retry", "test_asset_adjustment"):
+            value = self.read()
+            value["limits"]["environment_retry_max"] = 5
+            value["limits"]["test_asset_adjustment_max_rounds"] = 5
+            self.write(value)
+            for expected in range(1, 6):
+                attempt = self.call("increment", "--counter", counter)
+                self.assertTrue(attempt["allowed"])
+                self.assertEqual(attempt["value"], expected)
+            self.assertFalse(self.call("increment", "--counter", counter)["allowed"])
+        self.action("a")
+        self.assertFalse(self.read()["control"]["halt_required"])
 
     def test_startup_failures_can_be_analyzed_and_retried(self):
         for phase in ("STARTING", "WAITING_READY", "INTERACTING"):

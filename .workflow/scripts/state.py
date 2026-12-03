@@ -10,6 +10,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from cases import case_pass_errors, case_progress, parse_case, read_send_receipt, require_next_step
+
 
 PHASES = {
     "CREATED",
@@ -326,7 +328,7 @@ def command_set_context(args):
             raise ValueError("pending action program must be registered first")
         if args.program in context["pending_actions"]:
             raise ValueError("complete or reconcile this program's pending action first")
-        context["pending_actions"][args.program] = {
+        pending = {
             "action_id": args.pending_action,
             "program": args.program,
             "scenario": args.scenario,
@@ -334,6 +336,14 @@ def command_set_context(args):
             "instance_id": state["programs"][args.program]["current_instance_id"],
             "set_at": now_iso(),
         }
+        attempts = state.get("case_plans", {}).get(args.scenario)
+        if attempts:
+            plan = attempts[-1]
+            step = require_next_step(run_dir, plan, args.step, "SEND")
+            if args.program != step["target"]:
+                raise ValueError("program must match the planned SEND target: {}".format(step["target"]))
+            pending["case_attempt"] = plan["attempt"]
+        context["pending_actions"][args.program] = pending
     event = append_event(run_dir, state, {
         "type": "CONTEXT_UPDATED",
         "scenario": args.scenario,
@@ -343,6 +353,83 @@ def command_set_context(args):
         "observed_at": now_iso(),
         "summary": args.message or "",
     })
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_plan_cases(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] in ("WAITING_USER", "CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("cannot plan cases in {}".format(state["phase"]))
+    with Path(args.module_config).open("r", encoding="utf-8") as handle:
+        module = json.load(handle)
+    if module.get("module") != state["module"]:
+        raise ValueError("module config does not match the run")
+    case_ids = []
+    plans = state.setdefault("case_plans", {})
+    pending_cases = {item.get("scenario") for item in pending_actions(state).values()}
+    for path in args.files:
+        plan = parse_case(path, module)
+        case_id = plan["id"]
+        if case_id in case_ids or (case_id in plans and not args.retry):
+            raise ValueError("case already planned: {}; use --retry for a new attempt".format(case_id))
+        if case_id in pending_cases:
+            raise ValueError("reconcile the pending action before replanning {}".format(case_id))
+        attempts = plans.setdefault(case_id, [])
+        plan["attempt"] = len(attempts) + 1
+        attempts.append(plan)
+        case_ids.append(case_id)
+    append_event(run_dir, state, {"type": "CASES_PLANNED", "cases": case_ids})
+    print(json.dumps(case_progress(run_dir, state), ensure_ascii=False, indent=2))
+
+
+def command_record_check(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] not in ("STARTING", "WAITING_READY", "INTERACTING", "VERIFYING", "ANALYZING"):
+        raise ValueError("cannot record a check in {}".format(state["phase"]))
+    if not args.evidence.strip():
+        raise ValueError("supply actual evidence or explain why it is unavailable")
+    attempts = state.get("case_plans", {}).get(args.case)
+    if not attempts:
+        raise ValueError("case has not been planned: {}".format(args.case))
+    plan = attempts[-1]
+    step = require_next_step(run_dir, plan, args.step, "EXPECT")
+    result = {"status": args.status, "evidence": args.evidence, "observed_at": now_iso()}
+    plan["checks"][args.step] = result
+    event = append_event(run_dir, state, dict(result, type="CASE_CHECK", scenario=args.case,
+                                             step=args.step, source=step["target"], attempt=plan["attempt"]))
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_case_progress(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    print(json.dumps(case_progress(run_dir, state), ensure_ascii=False, indent=2))
+
+
+def command_reconcile_send(args):
+    run_dir, state = load_state(args.state_root, args.workflow_id)
+    if state["phase"] in ("CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("cannot reconcile a send in {}".format(state["phase"]))
+    if not args.evidence.strip():
+        raise ValueError("supply evidence that the pending input took effect")
+    pending = next((item for item in pending_actions(state).values()
+                    if item.get("scenario") == args.case and item.get("step") == args.step), None)
+    if not pending or pending.get("case_attempt") is None:
+        raise ValueError("no matching pending case action")
+    plan = state["case_plans"][args.case][-1]
+    step = next(item for item in plan["steps"] if item["id"] == args.step)
+    receipt = read_send_receipt(run_dir, plan, step)
+    if (not receipt or receipt["status"] not in ("WRITING", "PARTIAL")
+            or receipt.get("action_id") != pending["action_id"]
+            or pending["case_attempt"] != plan["attempt"]):
+        raise ValueError("no matching incomplete SEND receipt")
+    reconciliations = plan.setdefault("send_reconciliations", {})
+    if args.step in reconciliations:
+        raise ValueError("SEND already reconciled")
+    result = {"evidence": args.evidence, "observed_at": now_iso()}
+    reconciliations[args.step] = result
+    event = append_event(run_dir, state, dict(result, type="CASE_SEND_RECONCILED", scenario=args.case,
+                                             step=args.step, attempt=plan["attempt"],
+                                             action_id=pending["action_id"]))
     print(json.dumps(event, ensure_ascii=False))
 
 
@@ -569,20 +656,18 @@ def command_increment(args):
         limit = state["limits"]["service_start_max_attempts"]
         setter = lambda value: state["attempts"]["service_start"].__setitem__(program, value)
     elif args.counter == "environment_retry":
-        if state["phase"] != "ANALYZING":
-            raise ValueError("environment_retry can only increment in ANALYZING")
         current = state["attempts"]["environment_retry"]
         limit = state["limits"]["environment_retry_max"]
         setter = lambda value: state["attempts"].__setitem__("environment_retry", value)
     elif args.counter == "test_asset_adjustment":
-        if state["phase"] != "ANALYZING":
-            raise ValueError("test_asset_adjustment can only increment in ANALYZING")
         current = state["attempts"]["test_asset_adjustment"]
         limit = state["limits"]["test_asset_adjustment_max_rounds"]
         setter = lambda value: state["attempts"].__setitem__("test_asset_adjustment", value)
     else:
         raise ValueError("unsupported counter")
 
+    if state["phase"] in ("WAITING_USER", "CLEANING_UP", "REPORTING", "COMPLETED"):
+        raise ValueError("cannot increment attempts in {}".format(state["phase"]))
     attempted_value = current + 1
     allowed = attempted_value <= limit
     if allowed:
@@ -594,11 +679,6 @@ def command_increment(args):
             "limit": limit,
             "denied_at": now_iso(),
         })
-        state["control"] = {
-            "halt_required": True,
-            "reason": "attempt limit exceeded: {} ({}/{})".format(args.counter, attempted_value, limit),
-            "set_at": now_iso(),
-        }
     event = append_event(run_dir, state, {
         "type": "ATTEMPT_ALLOWED" if allowed else "ATTEMPT_DENIED",
         "counter": args.counter,
@@ -623,6 +703,10 @@ def command_set_result(args):
         raise ValueError("overall FAIL requires BUSINESS_STATUS FAIL")
     if args.business_status == "PASS" and pending_actions(state):
         raise ValueError("BUSINESS_STATUS PASS requires the pending action to be reconciled")
+    if args.business_status == "PASS":
+        errors = case_pass_errors(run_dir, state)
+        if errors:
+            raise ValueError(errors[0])
     state["result_candidate"] = args.status
     state["business_status"] = args.business_status
     state["result_summary"] = args.summary
@@ -753,7 +837,7 @@ def command_validate_report(args):
     try:
         from validate_report import parse_header, validate
         values = parse_header(report_path)
-        errors = validate(report_path, values, state)
+        errors = validate(report_path, values, state, run_dir)
     except Exception as error:
         errors = [str(error)]
     validation = {
@@ -789,7 +873,8 @@ def command_finish(args):
     if not report_path.is_file() or file_sha256(report_path) != validation.get("sha256"):
         raise ValueError("report changed after validation")
     from validate_report import parse_header, validate
-    errors = validate(report_path, parse_header(report_path), state)
+    values = parse_header(report_path)
+    errors = validate(report_path, values, state, run_dir)
     if errors:
         raise ValueError("report is no longer valid: {}".format("; ".join(errors)))
     if state.get("result_candidate") not in STATUSES:
@@ -923,6 +1008,7 @@ def command_resume_plan(args):
         "cleanup": state["cleanup"],
         "control": state["control"],
         "report_validation": state["report_validation"],
+        "case_progress": case_progress(run_dir, state),
         "next_action": next_action,
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -936,7 +1022,8 @@ def command_show(args):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-root", default=".workflow/state")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
+    sub.required = True
 
     new = sub.add_parser("new")
     new.add_argument("--module", required=True)
@@ -958,6 +1045,32 @@ def build_parser():
     context.add_argument("--program")
     context.add_argument("--message")
     context.set_defaults(func=command_set_context)
+
+    plan = sub.add_parser("plan-cases")
+    plan.add_argument("--id", dest="workflow_id", required=True)
+    plan.add_argument("--module-config", required=True)
+    plan.add_argument("--retry", action="store_true")
+    plan.add_argument("files", nargs="+")
+    plan.set_defaults(func=command_plan_cases)
+
+    check = sub.add_parser("record-check")
+    check.add_argument("--id", dest="workflow_id", required=True)
+    check.add_argument("--case", required=True)
+    check.add_argument("--step", required=True)
+    check.add_argument("--status", choices=("PASS", "FAIL", "UNKNOWN"), required=True)
+    check.add_argument("--evidence", required=True)
+    check.set_defaults(func=command_record_check)
+
+    progress = sub.add_parser("case-progress")
+    progress.add_argument("--id", dest="workflow_id", required=True)
+    progress.set_defaults(func=command_case_progress)
+
+    reconcile = sub.add_parser("reconcile-send")
+    reconcile.add_argument("--id", dest="workflow_id", required=True)
+    reconcile.add_argument("--case", required=True)
+    reconcile.add_argument("--step", required=True)
+    reconcile.add_argument("--evidence", required=True)
+    reconcile.set_defaults(func=command_reconcile_send)
 
     complete_action = sub.add_parser("complete-action")
     complete_action.add_argument("--id", dest="workflow_id", required=True)

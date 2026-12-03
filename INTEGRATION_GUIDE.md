@@ -88,12 +88,11 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 7. `.workflow/config/lifecycle.md` 已存在，且 `/test-workflow` 明确要求完整读取；
 8. `.workflow/state/` 与 `.workflow/reports/*.md` 不会污染 git 状态；
 9. 执行 `python3 -B -m unittest discover -s .workflow/scripts -p 'test*.py' -v`，检查全部回归结果及跳过项；
-10. 确认内网Agent工具允许 `test-workflow-orchestrator` 创建 `test-workflow-program-controller` 子Agent，子Agent能用主控Agent ID发送状态和事件；
-11. 选择一个模块运行 `/test-workflow-init <module>`，确认先人工复核、再由选项决定是否开始接入验收。
+10. 确认内网 Claude Code 能委派独立主控。常规运行由主控直接操作程序，按需验证观察 Agent 可用性；
+11. 选择一个模块运行 `/test-workflow-init <module>`。复核最小构建目标和运行范围，在实际 Linux 容器验证 FIFO、屏幕日志及选定用例到报告的链路；
+12. 对新 `.case` 模块，检查 `case-progress` 的逐步回执。模拟中断时，确认先核对待处理动作，再恢复或清理。
 
-能力验证只在首次集成或Claude Code升级后执行，不是每次业务测试的前置考试。使用不访问业务文件、不执行命令的Agent/SendMessage消息测试核实两层嵌套、后台完成通知和按ID续跑；保持会话持久化，`--no-session-persistence` 会导致完成后找不到子Agent记录。没有状态查询工具时使用完成通知及一次无副作用PING，不依赖后台 `ListAgents/TaskOutput`。本机2.1.250曾通过上述消息验证，内网安装仍以实际验证为准。
-
-本机2.1.263的隔离消息探测确认了两层后台Agent创建及同会话内SendMessage续跑，但未完整观察到子任务结果转达，CLI跨会话恢复也未通过；不能据此宣称整个内网链路已验收。真实项目需核实自定义Agent、消息转达和实际Skill调用。Linux专属FIFO测试在其他平台明确跳过。
+首次集成或 Claude Code 升级后验证实际入口和消息转达。后台模式不可用时可用前台主控，独立主控不可用时由 main 承担相同职责。复用原生 Skill 的模块单独验证其实际调用。Linux FIFO 用例在其他平台明确跳过。
 
 资产接入及ant运行边界见 `.workflow/modules/README.md`。同步更新全部脚本以兼容旧V2单动作状态；保留目标实际模块和 `.claude/skills` 等团队资产，不用源模板覆盖它们。
 

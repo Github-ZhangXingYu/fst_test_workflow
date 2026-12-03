@@ -27,16 +27,16 @@
     "temporary_resource_location": ".workflow/state/<TEST_WORKFLOW_ID>"
   },
   "agent_coordination": {
-    "default_programs_per_controller": 1,
+    "default_controller": "orchestrator",
     "status_interval_seconds": 60,
     "silence_probe_after_seconds": 180,
     "silence_is_failure": false,
     "replacement_requires_confirmed_unavailable": true
   },
   "limits": {
-    "service_start_max_attempts": 2,
-    "environment_retry_max": 1,
-    "test_asset_adjustment_max_rounds": 2,
+    "service_start_max_attempts": 5,
+    "environment_retry_max": 5,
+    "test_asset_adjustment_max_rounds": 5,
     "default_observation_interval_seconds": 5,
     "default_readiness_hard_timeout_seconds": 300,
     "default_interaction_hard_timeout_seconds": 600,
@@ -86,7 +86,8 @@
   },
   "code_policy": {
     "modify_business_code": false,
-    "modify_test_assets_only_after_confirmation": true,
+    "maintain_existing_test_assets": true,
+    "new_test_program_requires_confirmation": true,
     "business_failure_action": "report_only"
   }
 }

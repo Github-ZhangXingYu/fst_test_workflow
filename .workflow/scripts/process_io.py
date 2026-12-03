@@ -3,6 +3,7 @@
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from state import pending_actions, find_program_instance, validate_workflow_id, require_not_halted
+from cases import require_next_step, send_receipt_path
+from state import atomic_write_json, pending_actions, find_program_instance, validate_workflow_id, require_not_halted
 
 
 def now_iso():
@@ -216,6 +218,15 @@ def command_send(args):
     if (not pending or pending.get("action_id") != args.action_id
             or pending.get("program") != args.program):
         raise ValueError("FIFO input requires a matching pending_action")
+    receipt_path = None
+    if pending.get("case_attempt") is not None:
+        plan = state["case_plans"][pending["scenario"]][-1]
+        if plan["attempt"] != pending["case_attempt"]:
+            raise ValueError("pending action belongs to an older case attempt")
+        step = require_next_step(run_dir, plan, pending["step"], "SEND")
+        if args.program != step["target"] or args.text != step["input"] or args.no_newline:
+            raise ValueError("input must match the planned SEND verbatim and use its terminating newline")
+        receipt_path = send_receipt_path(run_dir, plan["id"], plan["attempt"], step["id"])
     registered_fifo = any(
         item.get("kind") == "fifo" and item.get("owner") == args.program
         and Path(item.get("path", "")).resolve() == fifo
@@ -236,6 +247,12 @@ def command_send(args):
     payload = args.text.encode(args.encoding)
     if not args.no_newline and not payload.endswith(b"\n"):
         payload += b"\n"
+    receipt = {
+        "test_workflow_id": args.workflow_id,
+        "fifo": str(fifo),
+        "program": args.program,
+        "action_id": args.action_id,
+    }
     deadline = time.monotonic() + args.timeout
     descriptor = None
     while descriptor is None:
@@ -252,20 +269,32 @@ def command_send(args):
         fifo_stat = os.fstat(descriptor)
         if (stdin_stat.st_dev, stdin_stat.st_ino) != (fifo_stat.st_dev, fifo_stat.st_ino):
             raise ValueError("FIFO is not the current program stdin; refusing input")
+        if receipt_path is not None:
+            receipt.update({
+                "case": plan["id"], "attempt": plan["attempt"], "step": step["id"],
+                "status": "WRITING", "started_at": now_iso(),
+                "input_sha256": hashlib.sha256(args.text.encode("utf-8")).hexdigest(),
+                "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            })
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with receipt_path.open("x", encoding="utf-8") as handle:
+                    json.dump(receipt, handle, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except FileExistsError:
+                raise ValueError("this SEND has a receipt; inspect it and reconcile before retrying")
         written = os.write(descriptor, payload)
+        receipt.update({"bytes_written": written, "sent_at": now_iso()})
+        if receipt_path is not None:
+            receipt["status"] = "SENT" if written == len(payload) else "PARTIAL"
+            atomic_write_json(receipt_path, receipt)
         if written != len(payload):
             raise ValueError("partial FIFO input: wrote {} of {} bytes; keep action pending, "
                              "inspect logs and do not resend the whole action".format(written, len(payload)))
     finally:
         os.close(descriptor)
-    print(json.dumps({
-        "test_workflow_id": args.workflow_id,
-        "fifo": str(fifo),
-        "program": args.program,
-        "action_id": args.action_id,
-        "bytes_written": written,
-        "sent_at": now_iso(),
-    }))
+    print(json.dumps(receipt, ensure_ascii=False))
 
 
 def command_inspect(args):
@@ -403,7 +432,8 @@ def command_log_slice(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command_name", required=True)
+    sub = parser.add_subparsers(dest="command_name")
+    sub.required = True
 
     launch = sub.add_parser("launch")
     launch.add_argument("--id", dest="workflow_id", required=True)

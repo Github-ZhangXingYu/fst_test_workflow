@@ -5,7 +5,8 @@
 ```text
 .workflow/modules/<module>/
 ├── module.json
-└── TESTING.md
+├── TESTING.md
+└── cases/         # 可选，保存 .case 用例
 ```
 
 ## `module.json`
@@ -18,6 +19,8 @@
 - 程序依赖关系；
 - `fifo / pty / tmux / none` 输入方式；
 - 模块级时间限制覆盖。
+- 可选的 `build`：记录已确认的构建 `cwd`、目标、命令参数 `argv` 和预期 `outputs`，供缺失、过期或修改后编译。旧模块可沿用 TESTING.md 中的构建说明。
+- 可选的 `evidence_sources`：程序 ID 以外的证据别名列表，具体来源写入 TESTING.md。
 - 可选的 `test_assets`：已有 skill、测试脚本、数据或说明的引用；缺省或空列表表示没有额外资产。
 
 不要把临时运行状态、长篇业务说明或未经确认的猜测写入 JSON。
@@ -39,15 +42,30 @@
 
 ## 接入流程
 
-1. 运行 `/test-workflow-init <module> [备注]` 完成AI只读调研；
-2. 人工回答全部阻塞问题并确认AI展示的关键事实；
-3. 缺少产物时选择由AI最小编译、自行编译或暂不处理；
-4. 确认后状态变为 `UNVERIFIED`，并可在选项框中直接开始acceptance；
-5. 接入验收总体PASS后标记 `READY`。
+1. 运行 `/test-workflow-init <module> [备注]` 调研并核对关键事实与实际执行边界。
+2. 已确认的模块进入 `UNVERIFIED`，验收时按需编译并实测输入通道、日志和首个场景。
+3. 总体 PASS 后标记 `READY`。随后可自动修正既有用例、给已有测试程序补小量能力并复测。
 
 `DRAFT` 禁止测试；`UNVERIFIED` 只允许acceptance；`READY` 才允许正式测试。非阻塞TODO可以保留，不应为了消灭所有TODO阻塞接入。
 
 模块可以保留自己已有的测试实现、数据和辅助脚本，工作流不强制改造成统一测试框架。
+
+## .case 用例
+
+一个 UTF-8 文本文件对应一个用例。注释以 `#` 开头。第一条指令为 `CASE <id>`，每个步骤 ID 在用例内唯一。各类别名使用字母、数字、下划线、连字符或点，以字母、数字或下划线开头。
+
+```text
+CASE quote-menu
+# 菜单示例，具体选项和输入格式按已验收的测试程序填写。
+SEND S01 quote_test | 1
+EXPECT S02 quote_test AFTER S01 | 控制台已提示输入合约和行情参数。
+```
+
+`SEND <步骤ID> <程序ID> | <输入>` 把分隔符右侧原样作为一行输入，FIFO 自动补换行。多段菜单输入写为多条 SEND，必要时用 EXPECT 等待提示。程序 ID 对应 module.json 的 `programs[].id`，与二进制名可以不同。含密钥或真实账号的输入通过已确认的环境机制提供，样例使用测试数据。
+
+`EXPECT <步骤ID> <证据来源> [AFTER <SEND步骤ID>] | <预期>` 指定程序 ID 或已配置的证据别名。AFTER 关联同一用例中更早的 SEND。AI 按实际日志、查询或回调核对，留实际值、业务 ID 和证据位置。现有自然语言场景仍可运行。
+
+主控在准备时校验并补齐所选用例，运行前用 `state.py plan-cases` 留快照。FIFO 发送和检查分别记录回执及证据，`case-progress` 可读逐步结果。恢复时复用同一个运行 ID。安全重跑受影响用例时用 `--retry` 新开尝试。
 
 ## ant 程序接入
 

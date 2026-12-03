@@ -16,7 +16,7 @@ SCRIPT = Path(__file__).with_name("state.py")
 class StateProtocolTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="test-workflow-state-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.state_root = self.root / "state"
         self.config = self.root / "workflow.json"
         self.config.write_text(json.dumps({
@@ -36,9 +36,9 @@ class StateProtocolTest(unittest.TestCase):
     def run_state(self, *args):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--state-root", str(self.state_root), *args],
-            text=True,
             encoding="utf-8",
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)

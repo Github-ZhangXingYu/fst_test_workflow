@@ -8,6 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from cases import case_pass_errors
 from state import pending_actions
 
 
@@ -60,7 +61,23 @@ def parse_header(path):
 
 def parse_time(value, field, errors):
     try:
-        parsed = datetime.fromisoformat(value)
+        if hasattr(datetime, "fromisoformat"):
+            parsed = datetime.fromisoformat(value)
+        else:
+            # Python 3.6 strptime requires numeric offsets without a colon.
+            match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:?\d{2})?", value)
+            if not match:
+                raise ValueError("invalid timestamp")
+            day, clock, fraction, offset = match.groups()
+            fmt = "%Y-%m-%dT%H:%M:%S"
+            timestamp = day + "T" + clock
+            if fraction:
+                fmt += ".%f"
+                timestamp += fraction
+            if offset:
+                fmt += "%z"
+                timestamp += "+0000" if offset == "Z" else offset.replace(":", "")
+            parsed = datetime.strptime(timestamp, fmt)
         if parsed.tzinfo is None:
             errors.append("{} must include a timezone".format(field))
             return None
@@ -70,7 +87,7 @@ def parse_time(value, field, errors):
         return None
 
 
-def validate(path, values, state=None):
+def validate(path, values, state=None, run_dir=None):
     path = Path(path).resolve()
     errors = []
     workflow_id = values["TEST_WORKFLOW_ID"]
@@ -145,6 +162,11 @@ def validate(path, values, state=None):
             errors.append("report BUSINESS_STATUS does not match state")
         if business_status == "PASS" and pending_actions(state):
             errors.append("BUSINESS_STATUS PASS requires no unresolved pending action")
+        if business_status == "PASS" and state.get("case_plans"):
+            if run_dir is None:
+                errors.append("case plans require a run directory to verify step evidence")
+            else:
+                errors.extend(case_pass_errors(run_dir, state))
         if state.get("phase") not in ("REPORTING", "COMPLETED"):
             errors.append("state must be REPORTING or COMPLETED during report validation")
         cleanup_status = state.get("cleanup", {}).get("status")
@@ -172,10 +194,13 @@ def main():
     try:
         values = parse_header(path)
         state = None
+        run_dir = None
         if args.state:
-            with Path(args.state).open("r", encoding="utf-8") as handle:
+            state_path = Path(args.state).resolve()
+            run_dir = state_path.parent
+            with state_path.open("r", encoding="utf-8") as handle:
                 state = json.load(handle)
-        errors = validate(path, values, state)
+        errors = validate(path, values, state, run_dir)
     except Exception as error:
         errors = [str(error)]
     result = {"report": str(path), "state": args.state, "valid": not errors, "errors": errors}

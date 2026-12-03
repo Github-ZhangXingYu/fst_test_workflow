@@ -4,6 +4,8 @@
   "status": "DRAFT",
   "last_verified_at": null,
   "test_assets": [],
+  "evidence_sources": [],
+  "build": [],
   "paths": {
     "business_source": "service/<module>",
     "test_source": "TODO",
