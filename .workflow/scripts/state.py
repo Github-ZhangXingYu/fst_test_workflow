@@ -10,7 +10,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from cases import case_pass_errors, case_progress, parse_case, read_send_receipt, require_next_step
+from cases import (IDENTIFIER, case_pass_errors, case_progress, parse_case,
+                   read_send_receipt, require_next_step, special_plan_errors)
 
 
 PHASES = {
@@ -49,6 +50,11 @@ OWNERSHIP = {"reused", "started_by_workflow"}
 PROGRAM_CLEANUP_TERMINAL = {"STOPPED", "ALREADY_EXITED", "PRESERVED", "FAILED"}
 RESOURCE_CLEANUP_TERMINAL = {"REMOVED", "RETAINED", "FAILED"}
 SCOPE_PATTERN = re.compile(r"^(default|acceptance|scenario:[A-Za-z0-9_.-]+|custom:[^\r\n]+)$")
+
+
+def workflow_version():
+    path = Path(__file__).resolve().parent.parent / "VERSION"
+    return (path.read_text(encoding="utf-8").strip() or "UNKNOWN") if path.is_file() else "UNKNOWN"
 
 
 def now_iso():
@@ -161,12 +167,61 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def module_directory(config, module):
+    if not IDENTIFIER.fullmatch(module):
+        raise ValueError("invalid module ID")
+    return Path(config.get("paths", {}).get("module_root", ".workflow/modules")).resolve() / module
+
+
+def suite_info(root, name):
+    if not IDENTIFIER.fullmatch(name):
+        raise ValueError("invalid suite ID")
+    path = (root if name == "default" else root / "suites" / name) / "module.json"
+    module = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(module, dict) or module.get("module") != root.name:
+        raise ValueError("suite module does not match {}".format(root.name))
+    return {"suite": name, "status": module.get("status"), "use_for": module.get("use_for", ""),
+            "module_config": str(path)}
+
+
+def command_suites(args):
+    config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    root = module_directory(config, args.module)
+    names = ["default"] if (root / "module.json").is_file() else []
+    names.extend(sorted(p.parent.name for p in (root / "suites").glob("*/module.json")
+                        if p.parent.name != "default"))
+    items = []
+    for name in names:
+        try:
+            items.append(suite_info(root, name))
+        except (ValueError, OSError) as error:
+            items.append({"suite": name, "error": str(error)})
+    print(json.dumps(items, ensure_ascii=False, indent=2))
+
+
+def check_suite_status(status, scope):
+    if status != "READY" and not (status == "UNVERIFIED" and scope == "acceptance"):
+        raise ValueError("suite status {} does not allow scope {}".format(status, scope))
+
+
 def command_new(args):
     module = sanitize_module(args.module)
     scope = validate_scope(args.scope)
     config_path = Path(args.config).resolve()
     with config_path.open("r", encoding="utf-8") as handle:
         config = json.load(handle)
+    selection = {}
+    if args.suite is not None:
+        info = suite_info(module_directory(config, args.module), args.suite)
+        check_suite_status(info["status"], scope)
+        selection = {"suite": args.suite, "module_config": info["module_config"]}
+    if args.special:
+        if not IDENTIFIER.fullmatch(args.module):
+            raise ValueError("invalid module ID")
+        if scope == "acceptance":
+            raise ValueError("special tests cannot be used for acceptance")
+        if scope == "default":
+            scope = "custom:special"
     limits = config.get("limits", {})
     required_limits = (
         "service_start_max_attempts",
@@ -193,6 +248,7 @@ def command_new(args):
     created_at = now_iso()
     state = {
         "schema_version": 2,
+        "workflow_version": workflow_version(),
         "test_workflow_id": workflow_id,
         "module": module,
         "scope": scope,
@@ -247,9 +303,16 @@ def command_new(args):
             "errors": [],
         },
     }
+    if args.special:
+        workspace = run_dir / "temporary-suite"
+        workspace.mkdir()
+        selection = {"special": True, "plan": str(run_dir / "PLAN.md"),
+                     "module_config": str(workspace / "module.json")}
+    state.update(selection)
     atomic_write_json(run_dir / "state.json", state)
     (run_dir / "events.jsonl").touch(exist_ok=False)
-    print(json.dumps({"test_workflow_id": workflow_id, "run_dir": str(run_dir)}, ensure_ascii=False))
+    print(json.dumps({"test_workflow_id": workflow_id, "run_dir": str(run_dir),
+                      "workflow_version": state["workflow_version"], **selection}, ensure_ascii=False))
 
 
 def command_transition(args):
@@ -272,6 +335,11 @@ def command_transition(args):
             raise ValueError("WAITING_USER can only return to {} or CLEANING_UP".format(expected))
     elif target not in ALLOWED_TRANSITIONS.get(previous, set()):
         raise ValueError("invalid phase transition: {} -> {}".format(previous, target))
+
+    if target == "STARTING" and state.get("special"):
+        errors = special_plan_errors(run_dir, state)
+        if errors:
+            raise ValueError(errors[0])
 
     if target == "WAITING_USER":
         if not args.message:
@@ -360,15 +428,24 @@ def command_plan_cases(args):
     run_dir, state = load_state(args.state_root, args.workflow_id)
     if state["phase"] in ("WAITING_USER", "CLEANING_UP", "REPORTING", "COMPLETED"):
         raise ValueError("cannot plan cases in {}".format(state["phase"]))
-    with Path(args.module_config).open("r", encoding="utf-8") as handle:
+    config = state.get("module_config") or args.module_config
+    if not config:
+        raise ValueError("supply --module-config for a legacy run")
+    if args.module_config and Path(args.module_config).resolve() != Path(config).resolve():
+        raise ValueError("module config differs from the selected suite")
+    with Path(config).open("r", encoding="utf-8") as handle:
         module = json.load(handle)
     if module.get("module") != state["module"]:
         raise ValueError("module config does not match the run")
+    if state.get("suite"):
+        check_suite_status(module.get("status"), state["scope"])
     case_ids = []
     plans = state.setdefault("case_plans", {})
     pending_cases = {item.get("scenario") for item in pending_actions(state).values()}
     for path in args.files:
         plan = parse_case(path, module)
+        if state.get("special") and not any(step["kind"] == "EXPECT" for step in plan["steps"]):
+            raise ValueError("special tests require a business EXPECT in every case")
         case_id = plan["id"]
         if case_id in case_ids or (case_id in plans and not args.retry):
             raise ValueError("case already planned: {}; use --retry for a new attempt".format(case_id))
@@ -707,6 +784,10 @@ def command_set_result(args):
         errors = case_pass_errors(run_dir, state)
         if errors:
             raise ValueError(errors[0])
+    elif args.business_status == "FAIL" and state.get("special"):
+        errors = special_plan_errors(run_dir, state, require_failure=True)
+        if errors:
+            raise ValueError(errors[0])
     state["result_candidate"] = args.status
     state["business_status"] = args.business_status
     state["result_summary"] = args.summary
@@ -1010,7 +1091,10 @@ def command_resume_plan(args):
         "report_validation": state["report_validation"],
         "case_progress": case_progress(run_dir, state),
         "next_action": next_action,
+        "workflow_version": state.get("workflow_version", "UNKNOWN"),
     }
+    result.update({key: state[key] for key in ("module", "scope", "suite", "special", "plan", "module_config")
+                   if key in state})
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -1021,12 +1105,21 @@ def command_show(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version="fst_test_workflow " + workflow_version())
     parser.add_argument("--state-root", default=".workflow/state")
     sub = parser.add_subparsers(dest="command")
     sub.required = True
 
+    suites = sub.add_parser("suites", help="list the module's default and named suites")
+    suites.add_argument("--module", required=True)
+    suites.add_argument("--config", default=".workflow/config/workflow.json")
+    suites.set_defaults(func=command_suites)
+
     new = sub.add_parser("new")
     new.add_argument("--module", required=True)
+    mode = new.add_mutually_exclusive_group()
+    mode.add_argument("--suite", help="default or one named suite")
+    mode.add_argument("--special", action="store_true", help="create an isolated, run-local test workspace")
     new.add_argument("--scope", default="default")
     new.add_argument("--config", default=".workflow/config/workflow.json")
     new.set_defaults(func=command_new)
@@ -1048,7 +1141,7 @@ def build_parser():
 
     plan = sub.add_parser("plan-cases")
     plan.add_argument("--id", dest="workflow_id", required=True)
-    plan.add_argument("--module-config", required=True)
+    plan.add_argument("--module-config", help="required only for runs without a bound suite")
     plan.add_argument("--retry", action="store_true")
     plan.add_argument("files", nargs="+")
     plan.set_defaults(func=command_plan_cases)

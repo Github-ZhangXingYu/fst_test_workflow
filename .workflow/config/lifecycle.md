@@ -5,27 +5,27 @@
 ## 1. 准备和阶段
 
 ```text
-python3 .workflow/scripts/state.py new --module <module> --scope <default|acceptance|scenario:id|custom:name>
+# 新运行按 modules/README.md 选择下列一条 new 命令
+python3 .workflow/scripts/state.py new --module <module> --suite <default或套件名> --scope <default|acceptance|scenario:id|custom:name>
+python3 .workflow/scripts/state.py new --module <module> --special --scope custom:<name>
 python3 .workflow/scripts/state.py transition --id <ID> --phase DISCOVERING
 python3 .workflow/scripts/state.py transition --id <ID> --phase PLANNING
-python3 .workflow/scripts/state.py transition --id <ID> --phase STARTING
 ```
 
-保存输出的 ID。根据需求和代码差异选择测试，确认预期与程序能力。已知范围内可直接补用例、修现有测试程序的小问题、执行已确认的最小编译。新增测试程序、改变业务预期或超出运行授权时，向用户提交具体缺口。尽量继续独立工作。
+保存输出的 ID 和配置路径。已知范围内可补用例、修现有测试程序的小问题、执行已确认的最小编译。专项测试按 [special-test.md](special-test.md) 先写方案再开发工具。改变业务预期或超出运行授权时提交具体缺口，尽量继续独立工作。
 
 阶段用于记录主要进展和支持恢复。启动后按场景进入 WAITING_READY、INTERACTING、VERIFYING 或 ANALYZING。分析可从当前阶段做，只有工作形态变化才切换阶段。需要用户决策且后续工作被阻塞时，可进入 WAITING_USER，记录原因并返回原阶段或清理。不论测试结果如何，最终设置结果、清理、报告，再调用 finish。
 
 ## 2. 计划与执行 .case
 
-用例格式见模块 README。已有模块可继续使用 TESTING.md 及经确认的测试资产。选定结构化用例后，先通过解析和别名检查，再保存本轮快照。
+用例格式见模块 README。正式套件可沿用 TESTING.md 及已确认的资产。准备阶段按选中的配置规划结构化用例。专项测试至少规划一个含业务 EXPECT 的用例。
 
 ```text
-python3 .workflow/scripts/state.py plan-cases --id <ID> \
-  --module-config .workflow/modules/<module>/module.json <case-file> [<case-file> ...]
+python3 .workflow/scripts/state.py plan-cases --id <ID> <case-file> [<case-file> ...]
 python3 .workflow/scripts/state.py case-progress --id <ID>
 ```
 
-按文件内顺序执行。修复后确需重跑时，先核对前一轮未完成动作和测试数据，再用 `plan-cases --retry` 开新尝试。旧快照、失败和证据保留。只重新规划受影响的用例。
+完成准备和用例规划后，运行 `python3 .workflow/scripts/state.py transition --id <ID> --phase STARTING`，按第 3 节启动场景需要的程序。按文件内顺序执行。修复后确需重跑时，先核对前一轮未完成动作和测试数据，再用 `plan-cases --retry` 开新尝试。旧快照、失败和证据保留。只重新规划受影响的用例。
 
 对于 SEND，用用例 ID 和 SEND 步骤 ID 登记；再给相同程序发该行输入。普通交互和旧场景沿用相同的动作登记协议。
 
@@ -82,7 +82,9 @@ python3 .workflow/scripts/state.py increment --id <ID> --counter test_asset_adju
 
 ## 5. 恢复和清理
 
-`state.py resume-plan --id <ID>` 给出当前阶段、用例进度、进程、游标、未完成动作和未登记的启动回执。先核对 PID 与启动标识。在 STARTING 或 CLEANING_UP 用 `state.py recover-launch --id <ID> --receipt <path>` 补登记，重复恢复同一回执不会重复启动。损坏或身份冲突的回执通过清理结果暴露。
+`state.py resume-plan --id <ID>` 返回原套件、配置路径或专项计划。按原选择核实现场，缺失或变化影响执行时先查明原因，清理仍按原登记操作。旧 V2 记录没有绑定配置时沿用原模块根目录和原快照，确需重新规划时给 `plan-cases` 传 `--module-config .workflow/modules/<module>/module.json`。
+
+恢复信息还包括当前阶段、用例进度、进程、游标、未完成动作和未登记的启动回执。先核对 PID 与启动标识。在 STARTING 或 CLEANING_UP 用 `state.py recover-launch --id <ID> --receipt <path>` 补登记，重复恢复同一回执不会重复启动。损坏或身份冲突的回执通过清理结果暴露。
 
 - 发现未完成输入时先查回执及业务日志。结构化 SEND 在写入前已经留下意图，`WRITING` 或 `PARTIAL` 表示效果待核实。只有实际证据证明该动作已生效时，用 `state.py reconcile-send --id <ID> --case <case-id> --step <step-id> --evidence '<evidence>'` 登记确认，再继续剩余检查。无法确认时保留证据；需要重跑，先隔离测试数据并确认可安全重测。
 - 仍在运行的委派者继续负责自己的工作，确认失效后才交接。只读观察可用于确认当前现场。
@@ -94,11 +96,11 @@ python3 .workflow/scripts/state.py increment --id <ID> --counter test_asset_adju
 
 ## 6. 报告和完成
 
-进入 REPORTING，按模板写 `.workflow/reports/<ID>.md`。报告先写 `TEST_WORKFLOW_RESULT_V2` 结果头，再说明运行代码、用例及资产修改、构建、场景结果、修复、步骤证据和清理。报告头以 state 为准。报告只放脱敏输入和证据位置。
+进入 REPORTING，按模板写 `.workflow/reports/<ID>.md`。报告先写 `TEST_WORKFLOW_RESULT_V2` 结果头，再说明运行代码、用例及资产修改、构建、场景结果、修复、步骤证据和清理。报告头以 state 为准。正文注明 state 中创建运行时的 `workflow_version`，缺失填 `UNKNOWN`。若恢复时版本变化，另记当前版本。报告只放脱敏输入和证据位置。
 
 ```text
 python3 .workflow/scripts/state.py validate-report --id <ID>
 python3 .workflow/scripts/state.py finish --id <ID>
 ```
 
-校验会核对 state、清理、用例必需的回执和检查结果。finish 再校验报告和哈希。故障时提交已证实的结果和未运行事项。接入验收总体 PASS 才将模块设为 READY。
+校验会核对 state、清理、用例必需的回执和检查结果。finish 再校验报告和哈希。故障时提交已证实的结果和未运行事项。仅正式套件的 acceptance 总体 PASS 才将该套件设为 READY。专项保留方案、代码与证据，不更新正式接入状态。

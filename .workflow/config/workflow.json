@@ -88,6 +88,7 @@
     "modify_business_code": false,
     "maintain_existing_test_assets": true,
     "new_test_program_requires_confirmation": true,
+    "allow_run_local_test_programs": true,
     "business_failure_action": "report_only"
   }
 }

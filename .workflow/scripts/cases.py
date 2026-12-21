@@ -120,8 +120,24 @@ def require_next_step(run_dir, plan, step_id, kind):
     raise ValueError("case {} already completed".format(plan["id"]))
 
 
+def special_plan_errors(run_dir, state, require_failure=False):
+    if not state.get("special"):
+        return []
+    plan = run_dir / "PLAN.md"
+    if not plan.is_file() or not plan.read_text(encoding="utf-8").strip():
+        return ["write PLAN.md before starting a special test"]
+    if not state.get("case_plans"):
+        return ["special tests require plan-cases with a business EXPECT"]
+    if require_failure and not any(
+            check.get("status") == "FAIL" and check.get("evidence")
+            for attempts in state["case_plans"].values() for attempt in attempts
+            for check in attempt["checks"].values()):
+        return ["special business failure requires a failed EXPECT with evidence"]
+    return []
+
+
 def case_pass_errors(run_dir, state):
-    errors = []
+    errors = special_plan_errors(run_dir, state)
     for case_id, item in case_progress(run_dir, state).items():
         for step in item["steps"]:
             expected = "SENT" if step["kind"] == "SEND" else "PASS"

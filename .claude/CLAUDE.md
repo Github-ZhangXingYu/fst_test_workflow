@@ -1,12 +1,12 @@
 # FST 测试工作流（test-workflow）
 
-`/test-workflow-init <module> [备注]` 调研并验收模块。`/test-workflow <module> [范围或需求]` 执行已接入模块。已有运行可用 `/test-workflow --resume <ID>` 或 `/test-workflow --cleanup <ID>`。
+`/test-workflow --version` 查询当前安装版本。`/test-workflow-init <module> [--suite <名称>] [备注]` 接入套件。`/test-workflow <module> [--suite <名称> | --special] [需求]` 支持自动选择、指定套件或专项测试。已有运行可用 `/test-workflow --resume <ID>` 或 `/test-workflow --cleanup <ID>`。
 
 ## 接入和测试资产
 
-模块接入资料位于 `.workflow/modules/<module>/`。`module.json` 记录程序和构建配置，`TESTING.md` 记录业务判据和程序控制卡。有结构化步骤的场景放在 `cases/*.case`，既有 Markdown 场景和已确认 skill 仍可使用。模块状态为 DRAFT、UNVERIFIED、READY。正式测试在 READY 后执行，接入验收通过才更新 READY。详细格式见 `.workflow/modules/README.md`。
+默认套件沿用 `.workflow/modules/<module>/`，其他套件放在其 `suites/<名称>/` 下，分别验收。`module.json` 记录程序和构建配置，`TESTING.md` 记录业务判据和程序控制卡。有结构化步骤的场景放在 `cases/*.case`，既有 Markdown 场景和已确认 skill 仍可使用。正式套件 DRAFT 只调研，UNVERIFIED 只验收，总体验收通过后该套件才是 READY。详细格式见 `.workflow/modules/README.md`。
 
-主控根据需求和代码差异审查覆盖，直接修正、补充用例和已有测试程序的小改动，并按已确认的最小构建命令编译。新增测试程序、改变已有业务预期或产生未确认的外部副作用时提交用户决定。业务失败作为测试结果保留，业务代码由开发流程处理。
+主控根据需求和代码差异审查覆盖，直接修正、补充用例和已有测试程序的小改动，并按已确认的最小构建命令编译。已有资产不足或尚未接入时，按 `.workflow/config/special-test.md` 先写本次 PLAN.md，再在运行目录自主新建测试程序。专项测试不改变正式接入状态。改变业务预期、引入新依赖或产生未确认的外部副作用时提交用户决定。业务失败只报告，业务源码插桩需单独明确授权。
 
 ## 执行和证据
 

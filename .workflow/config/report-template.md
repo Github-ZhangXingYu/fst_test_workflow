@@ -18,7 +18,10 @@ END_TEST_WORKFLOW_RESULT
 
 ## 测试需求与代码分析
 
+- 工作流版本（创建时的 `workflow_version`，旧记录缺失填 `UNKNOWN`）：
 - 用户需求：
+- 所选套件、配置路径和选择依据：
+- 专项测试附 `.workflow/state/<ID>/PLAN.md`、`temporary-suite/`、实际执行与方案的差异、工况命中证据、工具退出码及环境恢复结果。常规测试省略此项。
 - 代码版本/改动：
 - 受影响的 RPC 与业务场景：
 

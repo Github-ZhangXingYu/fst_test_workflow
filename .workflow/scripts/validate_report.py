@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from cases import case_pass_errors
+from cases import case_pass_errors, special_plan_errors
 from state import pending_actions
 
 
@@ -162,11 +162,16 @@ def validate(path, values, state=None, run_dir=None):
             errors.append("report BUSINESS_STATUS does not match state")
         if business_status == "PASS" and pending_actions(state):
             errors.append("BUSINESS_STATUS PASS requires no unresolved pending action")
-        if business_status == "PASS" and state.get("case_plans"):
+        if business_status == "PASS" and (state.get("case_plans") or state.get("special")):
             if run_dir is None:
                 errors.append("case plans require a run directory to verify step evidence")
             else:
                 errors.extend(case_pass_errors(run_dir, state))
+        if state.get("special") and business_status in ("PASS", "FAIL"):
+            if business_status == "FAIL" and run_dir is not None:
+                errors.extend(special_plan_errors(run_dir, state, require_failure=True))
+            if "PLAN.md" not in path.read_text(encoding="utf-8").partition(END)[2]:
+                errors.append("special test report must reference PLAN.md")
         if state.get("phase") not in ("REPORTING", "COMPLETED"):
             errors.append("state must be REPORTING or COMPLETED during report validation")
         cleanup_status = state.get("cleanup", {}).get("status")

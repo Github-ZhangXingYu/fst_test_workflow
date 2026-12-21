@@ -2,6 +2,7 @@
   "schema_version": 1,
   "module": "<module>",
   "status": "DRAFT",
+  "use_for": "",
   "last_verified_at": null,
   "test_assets": [],
   "evidence_sources": [],
