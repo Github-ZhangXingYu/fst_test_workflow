@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the committed workflow for transfer to the intranet."""
+"""Build the FST installation and upgrade ZIP in ../_pack/."""
 
 import re
 import subprocess
@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PATHS = (".claude/CLAUDE.md", ".claude/settings.json", ".claude/agents", ".claude/commands",
          ".workflow/VERSION", ".workflow/README.md", ".workflow/.gitignore",
          ".workflow/config", ".workflow/scripts", ".workflow/modules/README.md",
-         ".workflow/modules/_template", "INTEGRATION_GUIDE.md")
+         ".workflow/modules/_template", "INTEGRATION_GUIDE.md",
+         "docs/fst-test-workflow-v1.0.0.pdf")
 
 
 def git(*args):
@@ -28,7 +29,10 @@ def main():
     folder = ROOT.parent / "_pack"
     folder.mkdir(exist_ok=True)
     target = folder / "fst_test_workflow_v{}_{}.zip".format(version, date.today().strftime("%Y%m%d"))
-    data = git("archive", "--format=zip", "--prefix=fst_test_workflow/", commit, "--", *PATHS)
+    # Export the tree without Git's commit-ID comment. Pin mtimes for repeat builds.
+    timestamp = git("show", "-s", "--format=%cI", commit).decode().strip()
+    data = git("archive", "--format=zip", "--prefix=fst_test_workflow/",
+               "--mtime=" + timestamp, commit + "^{tree}", "--", *PATHS)
     if target.exists():
         if target.read_bytes() != data:
             raise SystemExit("同名包已存在且内容不同，未覆盖。请核对版本号。")

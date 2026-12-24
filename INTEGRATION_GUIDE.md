@@ -49,11 +49,9 @@ fst_test_workflow/.claude/  -> fst/.claude/
 fst_test_workflow/.workflow/ -> fst/.workflow/
 ```
 
-不要复制源仓库根目录的：
+升级包附带本指南和 [v1.0.0 项目手册](docs/fst-test-workflow-v1.0.0.pdf)，供内网查阅。手册对应历史版本，安装和升级以本指南及源包中的工作流文件为准。
 
-- `.gitignore`
-- `INTEGRATION_GUIDE.md`
-- 其他 README、背景说明或源仓库管理文件
+根目录 `README.md`、`INTEGRATION_GUIDE.md`、`.gitignore`、`docs/` 和 `tools/` 均留在源端。不要将这些文件或目录复制到 FST。
 
 不要使用一次递归复制覆盖整个目标目录。FST 中原有 `.claude` 规则和已经接入的模块都属于目标项目内容。
 
@@ -110,7 +108,7 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 
 至少执行以下检查：
 
-1. `git diff` 中没有源仓库根目录文档或 `.gitignore` 被复制进 FST；
+1. 检查 `git status` 和 `git diff`，确认没有把源仓库的根目录文档、PDF、打包工具或根目录 `.gitignore` 复制进 FST。
 2. FST 原有 `CLAUDE.md` 规则仍然存在，没有重复追加整份工作流文档；
 3. `/test-workflow-init`、`/test-workflow` 和 `test-workflow-orchestrator` 可以被Claude Code发现；
 4. `python3 .workflow/scripts/state.py --help` 可运行，`python3 .workflow/scripts/state.py --version` 输出 `fst_test_workflow 1.1.0`，与源包和目标的 `.workflow/VERSION` 一致。汇报升级前后版本。
@@ -141,4 +139,4 @@ fst_test_workflow/.workflow/ -> fst/.workflow/
 
 在独立的 `fst_test_workflow` 仓库中维护 `.workflow/VERSION`，采用 `主版本.次版本.修订号`，分别用于不兼容变更、兼容新增功能和兼容修复。更新本指南的版本差异和校验示例。提交后用 `v<版本号>` 标记对应提交。
 
-从独立仓库根目录运行 `python3 tools/package.py`。脚本读取 HEAD 的版本，按本机打包日期生成 `../_pack/fst_test_workflow_v<版本号>_<YYYYMMDD>.zip`，例如 `fst_test_workflow_v1.1.0_20261221.zip`。包内只包含集成所需的框架文件和本指南。打包工具留在独立仓库，不集成到 FST。
+在独立仓库根目录运行 `python3 tools/package.py`。脚本从 HEAD 读取版本和文件，按本机打包日期生成 `../_pack/fst_test_workflow_v<版本号>_<YYYYMMDD>.zip`。压缩包只包含工作流框架、本指南和项目手册，不包含 Git 历史、实际业务模块或运行数据。
